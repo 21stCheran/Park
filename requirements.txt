@@ -1,0 +1,31 @@
+# Core ML & Audio
+torch>=2.0.0
+torchaudio>=2.0.0
+librosa>=0.10.0
+soundfile>=0.12.0
+
+# Acoustic Analysis
+praat-parselmouth>=0.4.3
+pysptk>=0.2.0
+
+# Pre-trained Speech Models
+transformers>=4.30.0
+
+# Data & ML Utilities
+numpy>=1.24.0
+pandas>=1.5.0
+scikit-learn>=1.2.0
+scipy>=1.10.0
+
+# Visualization
+matplotlib>=3.7.0
+seaborn>=0.12.0
+
+# Explainability
+shap>=0.42.0
+captum>=0.6.0
+
+# Notebook Support
+jupyter>=1.0.0
+ipywidgets>=8.0.0
+tqdm>=4.65.0

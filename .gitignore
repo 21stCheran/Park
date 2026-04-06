@@ -1,0 +1,27 @@
+# Hide local AI tooling / prompt artifacts
+.claude/
+
+# Virtual environments
+.venv/
+venv/
+
+# Feature cache and runtime outputs
+cache/
+outputs/
+
+# Content you asked to exclude
+notebooks/
+docs/
+
+# Python cache/bytecode
+__pycache__/
+*.py[cod]
+
+# Environment files
+.env
+.env.*
+
+# OS/editor noise
+.DS_Store
+Thumbs.db
+.vscode/

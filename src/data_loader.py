@@ -6,6 +6,8 @@ Supports multiple datasets:
   - UCI Early Biomarkers: pre-extracted speech features from reading + monologue
   - Figshare: sustained "AH" vowels, PD vs HC
   - Oxford (Max Little): pre-extracted acoustic features (CSV)
+  - Italian PVS: sustained vowels, reading, DDK from 65 Italian speakers
+  - mPower: sustained vowel recordings from Sage Bionetworks (thousands of subjects)
 
 Also provides data augmentation (speed perturbation, SpecAugment),
 audio segmentation (chunking long recordings), and
@@ -120,6 +122,222 @@ def scan_figshare(data_dir: Path) -> List[SampleMetadata]:
                 speech_task="sustained_vowel",
                 dataset="figshare",
             ))
+    return samples
+
+
+# ---------------------------------------------------------------------------
+# Italian Parkinson's Voice and Speech (ItalianPVS) Parser
+# ---------------------------------------------------------------------------
+
+def scan_italian_pvs(data_dir: Path) -> List[SampleMetadata]:
+    """
+    Scan the Italian Parkinson's Voice and Speech dataset.
+
+    Expected structure (from IEEE DataPort):
+        data_dir/italian_pvs/
+            15 Young Healthy Control/
+                <Subject Name>/   (e.g. "Alberto R")
+                    B1*.wav, B2*.wav   (reading passages)
+                    D1*.wav, D2*.wav   (DDK)
+                    PR1*.wav           (phrase reading)
+                    FB1*.wav           (phonetically balanced)
+                    VA1*.wav, VA2*.wav (vowel /a/)
+                    VE1*.wav, ...      (vowel /e/, /i/, /o/, /u/)
+            22 Elderly Healthy Control/
+                <Subject Name>/ ...
+            28 People with Parkinson's disease/
+                1-5/
+                    <Subject Name>/ ...
+                6-10/ ...
+                11-16/ ...
+                17-28/ ...
+
+    65 subjects total: 37 HC (15 young + 22 elderly), 28 PD.
+    ~16 recordings per subject across speech tasks.
+    """
+    ipvs_dir = data_dir / "italian_pvs"
+    if not ipvs_dir.exists():
+        return []
+
+    samples = []
+
+    # Map file prefix to speech task
+    _TASK_MAP = {
+        "VA": "sustained_vowel", "VE": "sustained_vowel",
+        "VI": "sustained_vowel", "VO": "sustained_vowel",
+        "VU": "sustained_vowel",
+        "B": "reading",          # B1, B2 = brano (reading passage)
+        "PR": "reading",         # PR1 = phrase reading
+        "FB": "reading",         # FB1 = phonetically balanced
+        "D": "ddk",              # D1, D2 = diadochokinetic
+    }
+
+    def _infer_task(filename: str) -> str:
+        stem = filename.upper()
+        for prefix, task in _TASK_MAP.items():
+            if stem.startswith(prefix) and len(stem) > len(prefix) and stem[len(prefix)].isdigit():
+                return task
+        return "unknown"
+
+    # Group definitions: (folder name pattern, is_pd)
+    group_dirs = [
+        ("15 Young Healthy Control", False),
+        ("22 Elderly Healthy Control", False),
+        ("28 People with Parkinson's disease", True),
+    ]
+
+    for group_name, is_pd in group_dirs:
+        group_path = ipvs_dir / group_name
+        if not group_path.exists():
+            continue
+
+        # Collect all wav files recursively — subjects are identified by
+        # their immediate parent folder (the folder named after them)
+        for wav_file in sorted(group_path.rglob("*.wav")):
+            # Subject ID = the folder directly containing the wav file
+            subject_name = wav_file.parent.name
+            # Skip if parent is a numbered range folder (PD subgroups)
+            if re.match(r'^\d+-\d+$', subject_name):
+                continue
+            subject_id = f"ipvs_{subject_name.replace(' ', '_')}"
+
+            speech_task = _infer_task(wav_file.stem)
+
+            samples.append(SampleMetadata(
+                file_path=wav_file,
+                subject_id=subject_id,
+                health_status="pd" if is_pd else "hc",
+                is_pd=is_pd,
+                hoehn_yahr=2.0 if is_pd else 0.0,
+                updrs_ii_5=0.0,
+                updrs_iii_18=0.0,
+                speech_task=speech_task,
+                dataset="italian_pvs",
+            ))
+
+    if samples:
+        n_subjects = len(set(s.subject_id for s in samples))
+        print(f"  ItalianPVS: {len(samples)} recordings from {n_subjects} subjects "
+              f"({sum(s.is_pd for s in samples)} PD, "
+              f"{sum(not s.is_pd for s in samples)} HC)")
+
+    return samples
+
+
+# ---------------------------------------------------------------------------
+# mPower (Sage Bionetworks) Parser
+# ---------------------------------------------------------------------------
+
+def scan_mpower(data_dir: Path) -> List[SampleMetadata]:
+    """
+    Scan the mPower Parkinson's dataset (sustained vowel recordings).
+
+    Expected structure after download from Synapse:
+        data_dir/mpower/
+            audio/          - .m4a or .wav voice recordings
+            demographics.csv - participant metadata with healthCode, PD status
+            voice_activity.csv - links recordings to participants
+
+    mPower contains thousands of sustained vowel /a/ recordings (~10s each)
+    from iPhone microphones. Quality varies; recordings are m4a format
+    (convert to wav with ffmpeg before use).
+
+    To download: register at synapse.org, access syn4993293,
+    use synapse client to download voice activity data.
+    """
+    mpower_dir = data_dir / "mpower"
+    if not mpower_dir.exists():
+        return []
+
+    samples = []
+    audio_dir = mpower_dir / "audio"
+
+    # Look for a metadata CSV that maps recordings to PD status
+    meta_path = mpower_dir / "voice_activity.csv"
+    if not meta_path.exists():
+        # Try alternate metadata filenames
+        for alt in ["metadata.csv", "demographics.csv", "participants.csv"]:
+            alt_path = mpower_dir / alt
+            if alt_path.exists():
+                meta_path = alt_path
+                break
+
+    if meta_path.exists() and audio_dir.exists():
+        try:
+            meta_df = pd.read_csv(meta_path)
+            # mPower typically has columns: healthCode, medTimepoint,
+            # audio file reference, professional-diagnosis
+            # Adapt column names based on what's available
+            diag_col = None
+            for col in meta_df.columns:
+                if "diagnosis" in col.lower() or "professional" in col.lower():
+                    diag_col = col
+                    break
+
+            if diag_col is None:
+                print("  mPower: metadata found but no diagnosis column detected")
+                return []
+
+            id_col = None
+            for col in meta_df.columns:
+                if "healthcode" in col.lower() or "recordid" in col.lower():
+                    id_col = col
+                    break
+
+            if id_col is None:
+                id_col = meta_df.columns[0]
+
+            for _, row in meta_df.iterrows():
+                subject_id = f"mp_{row[id_col]}"
+                is_pd = bool(row[diag_col])
+
+                # Find matching audio file
+                record_id = str(row.get("recordId", row[id_col]))
+                audio_files = list(audio_dir.glob(f"*{record_id}*"))
+                if not audio_files:
+                    continue
+
+                for audio_file in audio_files:
+                    if audio_file.suffix.lower() in [".wav", ".m4a", ".mp3", ".flac"]:
+                        samples.append(SampleMetadata(
+                            file_path=audio_file,
+                            subject_id=subject_id,
+                            health_status="pd" if is_pd else "hc",
+                            is_pd=is_pd,
+                            hoehn_yahr=2.0 if is_pd else 0.0,
+                            updrs_ii_5=0.0,
+                            updrs_iii_18=0.0,
+                            speech_task="sustained_vowel",
+                            dataset="mpower",
+                        ))
+        except Exception as e:
+            print(f"  mPower: error reading metadata: {e}")
+
+    elif audio_dir.exists():
+        # Fallback: if audio exists but no metadata, scan by folder structure
+        # Expect: audio/PD/*.wav and audio/HC/*.wav
+        for label_dir, is_pd in [("HC", False), ("PD", True)]:
+            folder = audio_dir / label_dir
+            if not folder.exists():
+                continue
+            for audio_file in sorted(folder.glob("*.wav")):
+                samples.append(SampleMetadata(
+                    file_path=audio_file,
+                    subject_id=f"mp_{audio_file.stem}",
+                    health_status="pd" if is_pd else "hc",
+                    is_pd=is_pd,
+                    hoehn_yahr=2.0 if is_pd else 0.0,
+                    updrs_ii_5=0.0,
+                    updrs_iii_18=0.0,
+                    speech_task="sustained_vowel",
+                    dataset="mpower",
+                ))
+
+    if samples:
+        print(f"  mPower: {len(samples)} recordings "
+              f"({sum(s.is_pd for s in samples)} PD, "
+              f"{sum(not s.is_pd for s in samples)} HC)")
+
     return samples
 
 
@@ -294,6 +512,12 @@ def scan_all_datasets(
     fig_dir = data_dir / "figshare"
     if fig_dir.exists():
         all_samples.extend(scan_figshare(fig_dir))
+
+    # 3. Italian Parkinson's Voice and Speech (if downloaded)
+    all_samples.extend(scan_italian_pvs(data_dir))
+
+    # 4. mPower (if downloaded)
+    all_samples.extend(scan_mpower(data_dir))
 
     return all_samples
 

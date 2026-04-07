@@ -9,12 +9,14 @@ Usage:
   python run_pipeline.py --exp 4      # Experiment 4 only: Multi-modal comparison
   python run_pipeline.py --exp 1 2    # Run experiments 1 and 2
   python run_pipeline.py --exp 1 4    # Run experiments 1 and 4
+  python run_pipeline.py --exp 5      # Cross-dataset comparison (MDVR vs Italian PVS)
 
 Experiments:
   1  Simple Classifiers on Segmented MDVR-KCL (saves model + plots to outputs/)
   2  LOSO Cross-Validation on MDVR-KCL (most rigorous evaluation)
   3  UCI Early Biomarkers Dataset (independent validation)
   4  Multi-Modal: MDVR + Figshare sustained vowels (comparison + stacking)
+  5  Cross-Dataset Comparison: MDVR vs Italian PVS (within, across, combined)
 
 The saved model (outputs/classifier.pkl) and visualizations come from Experiment 1.
 LOSO results (Experiment 2) are the primary accuracy metric for the paper.
@@ -731,7 +733,7 @@ def _save_branch_comparison(standalone, importances, output_dir):
     fig, axes = plt.subplots(1, 2, figsize=(14, 5))
 
     # Panel 1: Standalone LOSO accuracy per branch + combined
-    labels = ["Classical\n(109 dims)", "Embedding\n(768>50)", "Articulatory\n(12 dims)",
+    labels = ["Classical\n(109 dims)", "Embedding\n(768>50)", "Articulatory\n(20 dims)",
               "Glottal\n(10 dims)", "ALL\nCOMBINED"]
     accs = standalone_accs + [combined_acc]
     colors = ["#2196F3", "#4CAF50", "#FF9800", "#E91E63", "#9C27B0"]
@@ -766,10 +768,10 @@ def _save_branch_comparison(standalone, importances, output_dir):
     rows = []
     for b in branches:
         rows.append({"Branch": b, "Dimensions": {"classical": 109, "embedding": "768>50",
-                     "articulatory": 12, "glottal": 10}[b],
+                     "articulatory": 20, "glottal": 10}[b],
                      "Standalone_BalAcc": standalone.get(b, 0),
                      "Normalized_Importance": importances.get(b, 0)})
-    rows.append({"Branch": "ALL COMBINED", "Dimensions": 181,
+    rows.append({"Branch": "ALL COMBINED", "Dimensions": 189,
                  "Standalone_BalAcc": combined_acc, "Normalized_Importance": 1.0})
     import csv
     csv_path = output_dir / "branch_comparison.csv"
@@ -1217,22 +1219,328 @@ def _plot_multimodal_comparison(
 # Main
 # =========================================================================
 
+def _extract_dataset_features(samples, config, cache, classical_ext, embedding_ext,
+                               articulatory_ext, glottal_ext, label):
+    """Helper to extract features for a set of samples."""
+    feats, labels, sev, sids = extract_features_for_samples(
+        samples, config, cache,
+        classical_ext, embedding_ext, articulatory_ext, glottal_ext,
+        label, augment=False,
+    )
+    return feats, labels, sev, sids
+
+
+def _cross_dataset_eval(train_feats, train_labels, test_feats, test_labels,
+                        test_sids, classifier_type="svm", pca_dim=50,
+                        save_path=None):
+    """Train on one dataset, test on another. Returns subject-level metrics.
+    If save_path is given, saves the trained model there."""
+    output_dir = save_path.parent if save_path else Path("outputs")
+    clf = SimpleClassifier(classifier_type, output_dir=output_dir, pca_embedding_dim=pca_dim)
+    clf.fit(train_feats, train_labels)
+    if save_path:
+        import joblib as _joblib
+        _joblib.dump({"clf": clf.clf, "scalers": clf.scalers, "pca": clf.pca}, save_path)
+        print(f"  Model saved: {save_path}")
+
+    preds = clf.predict(test_feats)
+    probs = clf.predict_proba(test_feats)
+
+    # Subject-level majority voting
+    unique_sids = sorted(set(test_sids))
+    subj_true, subj_pred, subj_prob = [], [], []
+    for sid in unique_sids:
+        mask = test_sids == sid
+        subj_true.append(int(test_labels[mask][0]))
+        subj_pred.append(int(np.mean(preds[mask]) >= 0.5))
+        subj_prob.append(float(np.mean(probs[mask])))
+
+    subj_true = np.array(subj_true)
+    subj_pred = np.array(subj_pred)
+    subj_prob = np.array(subj_prob)
+
+    acc = accuracy_score(subj_true, subj_pred)
+    bal_acc = balanced_accuracy_score(subj_true, subj_pred)
+    f1 = f1_score(subj_true, subj_pred, zero_division=0)
+    try:
+        auc = roc_auc_score(subj_true, subj_prob)
+    except ValueError:
+        auc = 0.5
+
+    return {
+        "accuracy": acc,
+        "balanced_accuracy": bal_acc,
+        "f1_score": f1,
+        "auc_roc": auc,
+        "n_correct": int((subj_pred == subj_true).sum()),
+        "n_total": len(subj_true),
+        "predictions": subj_pred,
+        "true_labels": subj_true,
+        "probabilities": subj_prob,
+    }
+
+
+# =========================================================================
+# EXPERIMENT 5: Cross-Dataset Methodological Comparison
+# =========================================================================
+
+def run_cross_dataset_experiment(config, device):
+    """
+    Methodological cross-dataset comparison between MDVR-KCL and Italian PVS.
+
+    Tests:
+      A) MDVR-only LOSO (baseline with new features)
+      B) Italian PVS-only LOSO
+      C) Train MDVR -> Test Italian PVS (cross-dataset generalization)
+      D) Train Italian PVS -> Test MDVR (reverse generalization)
+      E) Combined training LOSO (all subjects pooled)
+      F) Best model selection (picks highest-performing approach)
+
+    Saves a comparison table and confusion matrices to outputs/.
+    """
+    import csv as csv_mod
+    import matplotlib.pyplot as plt
+
+    print("\n=== Cross-Dataset Methodological Comparison ===")
+    print("MDVR-KCL vs Italian PVS: within-dataset, cross-dataset, and combined\n")
+
+    output_dir = Path(config.data.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # --- Scan and filter datasets ---
+    all_samples = scan_all_datasets(
+        PROJECT_ROOT / "data",
+        segment=True,
+        chunk_duration=15.0,
+        chunk_overlap=5.0,
+    )
+
+    mdvr_samples = [s for s in all_samples if s.dataset == "mdvr_kcl"]
+    ipvs_samples = [s for s in all_samples if s.dataset == "italian_pvs"]
+
+    if not mdvr_samples:
+        print("ERROR: MDVR-KCL dataset not found")
+        return
+    if not ipvs_samples:
+        print("ERROR: Italian PVS dataset not found in data/italian_pvs/")
+        return
+
+    mdvr_subjects = sorted(set(s.subject_id for s in mdvr_samples))
+    ipvs_subjects = sorted(set(s.subject_id for s in ipvs_samples))
+    print(f"MDVR-KCL: {len(mdvr_samples)} chunks, {len(mdvr_subjects)} subjects "
+          f"({sum(s.is_pd for s in mdvr_samples)} PD chunks)")
+    print(f"Italian PVS: {len(ipvs_samples)} chunks, {len(ipvs_subjects)} subjects "
+          f"({sum(s.is_pd for s in ipvs_samples)} PD chunks)")
+
+    # --- Extract features ---
+    print("\n--- Extracting features (cached after first run) ---")
+    cache = FeatureCache(PROJECT_ROOT / "cache")
+    classical_ext = ClassicalFeatureExtractor(config.classical, config.audio.sample_rate)
+    embedding_ext = SpeechEmbeddingExtractor(config.embedding, device=device)
+    articulatory_ext = ArticulatoryFeatureExtractor(config.articulatory, config.audio.sample_rate)
+    glottal_ext = GlottalFeatureExtractor(config.glottal, config.audio.sample_rate)
+
+    t0 = time.time()
+    mdvr_feats, mdvr_labels, mdvr_sev, mdvr_sids = _extract_dataset_features(
+        mdvr_samples, config, cache, classical_ext, embedding_ext,
+        articulatory_ext, glottal_ext, "mdvr",
+    )
+    ipvs_feats, ipvs_labels, ipvs_sev, ipvs_sids = _extract_dataset_features(
+        ipvs_samples, config, cache, classical_ext, embedding_ext,
+        articulatory_ext, glottal_ext, "ipvs",
+    )
+    print(f"\nFeature extraction took {time.time() - t0:.1f}s")
+
+    if mdvr_feats is None or ipvs_feats is None:
+        print("ERROR: Feature extraction failed for one or both datasets")
+        return
+
+    results = {}
+
+    # --- A) MDVR-only LOSO ---
+    print("\n" + "=" * 60)
+    print("A) MDVR-only LOSO")
+    print("=" * 60)
+    mdvr_loso = loso_cv_simple(
+        mdvr_feats, mdvr_labels, mdvr_sids,
+        classifier_type="svm", pca_dim=50,
+    )
+    results["A_MDVR_LOSO"] = mdvr_loso
+    print(f"\n  Accuracy: {mdvr_loso['accuracy']:.4f} ({mdvr_loso['n_correct']}/{mdvr_loso['n_total']})")
+    print(f"  Balanced Accuracy: {mdvr_loso['balanced_accuracy']:.4f}")
+    print(f"  AUC-ROC: {mdvr_loso['auc_roc']:.4f}")
+
+    # --- B) Italian PVS-only LOSO ---
+    print("\n" + "=" * 60)
+    print("B) Italian PVS-only LOSO")
+    print("=" * 60)
+    ipvs_loso = loso_cv_simple(
+        ipvs_feats, ipvs_labels, ipvs_sids,
+        classifier_type="svm", pca_dim=50,
+    )
+    results["B_IPVS_LOSO"] = ipvs_loso
+    print(f"\n  Accuracy: {ipvs_loso['accuracy']:.4f} ({ipvs_loso['n_correct']}/{ipvs_loso['n_total']})")
+    print(f"  Balanced Accuracy: {ipvs_loso['balanced_accuracy']:.4f}")
+    print(f"  AUC-ROC: {ipvs_loso['auc_roc']:.4f}")
+
+    # --- C) Train MDVR -> Test Italian PVS ---
+    print("\n" + "=" * 60)
+    print("C) Train on MDVR -> Test on Italian PVS (cross-dataset)")
+    print("=" * 60)
+    cross_m2i = _cross_dataset_eval(
+        mdvr_feats, mdvr_labels, ipvs_feats, ipvs_labels, ipvs_sids,
+        classifier_type="svm", pca_dim=50,
+        save_path=output_dir / "model_trained_on_mdvr.pkl",
+    )
+    results["C_MDVR_to_IPVS"] = cross_m2i
+    print(f"  Accuracy: {cross_m2i['accuracy']:.4f} ({cross_m2i['n_correct']}/{cross_m2i['n_total']})")
+    print(f"  Balanced Accuracy: {cross_m2i['balanced_accuracy']:.4f}")
+    print(f"  AUC-ROC: {cross_m2i['auc_roc']:.4f}")
+
+    # --- D) Train Italian PVS -> Test MDVR ---
+    print("\n" + "=" * 60)
+    print("D) Train on Italian PVS -> Test on MDVR (cross-dataset)")
+    print("=" * 60)
+    cross_i2m = _cross_dataset_eval(
+        ipvs_feats, ipvs_labels, mdvr_feats, mdvr_labels, mdvr_sids,
+        classifier_type="svm", pca_dim=50,
+        save_path=output_dir / "model_trained_on_ipvs.pkl",
+    )
+    results["D_IPVS_to_MDVR"] = cross_i2m
+    print(f"  Accuracy: {cross_i2m['accuracy']:.4f} ({cross_i2m['n_correct']}/{cross_i2m['n_total']})")
+    print(f"  Balanced Accuracy: {cross_i2m['balanced_accuracy']:.4f}")
+    print(f"  AUC-ROC: {cross_i2m['auc_roc']:.4f}")
+
+    # --- E) Combined LOSO (pool all subjects, LOSO across both datasets) ---
+    print("\n" + "=" * 60)
+    print("E) Combined Training LOSO (MDVR + Italian PVS pooled)")
+    print("=" * 60)
+    combined_feats = {
+        k: np.vstack([mdvr_feats[k], ipvs_feats[k]])
+        for k in mdvr_feats
+    }
+    combined_labels = np.concatenate([mdvr_labels, ipvs_labels])
+    combined_sids = np.concatenate([mdvr_sids, ipvs_sids])
+
+    combined_loso = loso_cv_simple(
+        combined_feats, combined_labels, combined_sids,
+        classifier_type="svm", pca_dim=50,
+    )
+    results["E_Combined_LOSO"] = combined_loso
+    print(f"\n  Accuracy: {combined_loso['accuracy']:.4f} ({combined_loso['n_correct']}/{combined_loso['n_total']})")
+    print(f"  Balanced Accuracy: {combined_loso['balanced_accuracy']:.4f}")
+    print(f"  AUC-ROC: {combined_loso['auc_roc']:.4f}")
+
+    # Save a final combined model trained on ALL data (no held-out set)
+    print("\n  Training final combined model on all data...")
+    import joblib as _joblib
+    final_combined_clf = SimpleClassifier("svm", output_dir=output_dir, pca_embedding_dim=50)
+    final_combined_clf.fit(combined_feats, combined_labels)
+    _joblib.dump(
+        {"clf": final_combined_clf.clf, "scalers": final_combined_clf.scalers, "pca": final_combined_clf.pca},
+        output_dir / "model_trained_on_combined.pkl",
+    )
+    print(f"  Model saved: {output_dir / 'model_trained_on_combined.pkl'}")
+
+    # --- F) Summary comparison ---
+    print("\n" + "=" * 60)
+    print("SUMMARY: Cross-Dataset Comparison")
+    print("=" * 60)
+
+    summary_rows = []
+    labels_map = {
+        "A_MDVR_LOSO": "A) MDVR LOSO",
+        "B_IPVS_LOSO": "B) Italian PVS LOSO",
+        "C_MDVR_to_IPVS": "C) Train MDVR -> Test IPVS",
+        "D_IPVS_to_MDVR": "D) Train IPVS -> Test MDVR",
+        "E_Combined_LOSO": "E) Combined LOSO",
+    }
+
+    print(f"\n  {'Experiment':<32s} {'Acc':>7s} {'BalAcc':>7s} {'AUC':>7s} {'Correct':>10s}")
+    print("  " + "-" * 66)
+    best_key = None
+    best_bacc = 0
+    for key in ["A_MDVR_LOSO", "B_IPVS_LOSO", "C_MDVR_to_IPVS", "D_IPVS_to_MDVR", "E_Combined_LOSO"]:
+        r = results[key]
+        label = labels_map[key]
+        print(f"  {label:<32s} {r['accuracy']:>7.3f} {r['balanced_accuracy']:>7.3f} "
+              f"{r['auc_roc']:>7.3f} {r['n_correct']:>3d}/{r['n_total']:<3d}")
+        summary_rows.append({
+            "Experiment": label,
+            "Accuracy": f"{r['accuracy']:.4f}",
+            "Balanced_Accuracy": f"{r['balanced_accuracy']:.4f}",
+            "AUC_ROC": f"{r['auc_roc']:.4f}",
+            "Correct": f"{r['n_correct']}/{r['n_total']}",
+        })
+        if r["balanced_accuracy"] > best_bacc:
+            best_bacc = r["balanced_accuracy"]
+            best_key = key
+
+    print(f"\n  BEST: {labels_map[best_key]} (Balanced Accuracy = {best_bacc:.4f})")
+
+    # Save CSV
+    csv_path = output_dir / "cross_dataset_comparison.csv"
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_mod.DictWriter(f, fieldnames=["Experiment", "Accuracy", "Balanced_Accuracy", "AUC_ROC", "Correct"])
+        w.writeheader()
+        w.writerows(summary_rows)
+    print(f"\n  Saved: {csv_path}")
+
+    # Save comparison bar chart
+    fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+    exp_labels = [labels_map[k].replace("Train ", "").replace("Test ", "")
+                  for k in ["A_MDVR_LOSO", "B_IPVS_LOSO", "C_MDVR_to_IPVS", "D_IPVS_to_MDVR", "E_Combined_LOSO"]]
+    colors = ["#2196F3", "#4CAF50", "#FF9800", "#E91E63", "#9C27B0"]
+
+    for ax, metric, title in [
+        (axes[0], "accuracy", "Accuracy"),
+        (axes[1], "balanced_accuracy", "Balanced Accuracy"),
+        (axes[2], "auc_roc", "AUC-ROC"),
+    ]:
+        vals = [results[k][metric] for k in ["A_MDVR_LOSO", "B_IPVS_LOSO", "C_MDVR_to_IPVS", "D_IPVS_to_MDVR", "E_Combined_LOSO"]]
+        bars = ax.bar(range(len(vals)), vals, color=colors, edgecolor="black", linewidth=0.5)
+        ax.set_xticks(range(len(vals)))
+        ax.set_xticklabels(["A", "B", "C", "D", "E"], fontsize=11)
+        ax.set_ylabel(title)
+        ax.set_title(title)
+        ax.set_ylim(0, 1.0)
+        ax.axhline(0.5, color='gray', linestyle='--', alpha=0.5)
+        for bar, val in zip(bars, vals):
+            ax.text(bar.get_x() + bar.get_width()/2, val + 0.01,
+                    f"{val:.3f}", ha="center", fontsize=9, fontweight="bold")
+
+    fig.suptitle("Cross-Dataset Comparison: MDVR-KCL vs Italian PVS", fontsize=14)
+
+    # Add legend
+    from matplotlib.patches import Patch
+    legend_elements = [Patch(facecolor=c, label=l) for c, l in zip(colors, [
+        "A) MDVR LOSO", "B) IPVS LOSO", "C) MDVR->IPVS", "D) IPVS->MDVR", "E) Combined LOSO"
+    ])]
+    fig.legend(handles=legend_elements, loc='lower center', ncol=5, fontsize=9,
+               bbox_to_anchor=(0.5, -0.02))
+    fig.tight_layout(rect=[0, 0.05, 1, 0.95])
+    fig.savefig(output_dir / "cross_dataset_comparison.png", dpi=150, bbox_inches='tight')
+    plt.close(fig)
+    print(f"  Saved: {output_dir / 'cross_dataset_comparison.png'}")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="PD Speech Detection Pipeline",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
-  python run_pipeline.py              Run all 4 experiments
+  python run_pipeline.py              Run all experiments (1-4)
   python run_pipeline.py --exp 1      MDVR classifiers only (saves model + plots)
   python run_pipeline.py --exp 2      LOSO cross-validation only (primary metric)
   python run_pipeline.py --exp 1 2    MDVR classifiers + LOSO
   python run_pipeline.py --exp 4      Multi-modal comparison only
+  python run_pipeline.py --exp 5      Cross-dataset comparison (MDVR vs Italian PVS)
         """,
     )
     parser.add_argument(
         "--exp", nargs="*", type=int, default=None,
-        help="Which experiments to run (1-4). Default: all.",
+        help="Which experiments to run (1-5). Default: 1-4.",
     )
     args = parser.parse_args()
 
@@ -1276,6 +1584,13 @@ Examples:
         print("# (MDVR vs Figshare vs Combined vs Stacking Ensemble)")
         print("#" * 65)
         run_multimodal_experiment(config, device)
+
+    if 5 in experiments:
+        print("\n" + "#" * 65)
+        print("# EXPERIMENT 5: Cross-Dataset Comparison (MDVR vs Italian PVS)")
+        print("# Train/test within and across datasets, then combined")
+        print("#" * 65)
+        run_cross_dataset_experiment(config, device)
 
     print("\nDone.")
 

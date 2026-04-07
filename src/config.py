@@ -77,7 +77,7 @@ class ModelConfig:
     # Feature dimensions from each branch
     classical_dim: int = 109          # Total classical features
     embedding_dim: int = 768          # wav2vec2 embedding size
-    articulatory_dim: int = 12        # Articulatory timing features
+    articulatory_dim: int = 20        # Articulatory timing features (pause:5 + syllable:4 + rhythm:3 + respiratory:4 + unvoiced:4)
     glottal_dim: int = 10             # Glottal/breath features
 
     # Fusion - VERY SIMPLE for tiny dataset (37 subjects)

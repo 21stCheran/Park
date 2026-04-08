@@ -12,7 +12,9 @@ Key improvements over naive concatenation:
 """
 
 import numpy as np
-from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier
+from sklearn.ensemble import (
+    RandomForestClassifier, GradientBoostingClassifier, VotingClassifier,
+)
 from sklearn.svm import SVC
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
@@ -90,6 +92,24 @@ class SimpleClassifier:
                 min_samples_leaf=3,
                 subsample=0.8,
                 random_state=42
+            )
+        elif clf_type == "ensemble":
+            return VotingClassifier(
+                estimators=[
+                    ("rf", RandomForestClassifier(
+                        n_estimators=200, class_weight="balanced",
+                        max_depth=5, min_samples_leaf=3, random_state=42,
+                    )),
+                    ("gb", GradientBoostingClassifier(
+                        n_estimators=100, max_depth=3, min_samples_leaf=3,
+                        subsample=0.8, random_state=42,
+                    )),
+                    ("lr", LogisticRegression(
+                        class_weight="balanced", max_iter=2000,
+                        C=0.1, solver="saga", penalty="l1", random_state=42,
+                    )),
+                ],
+                voting="soft",
             )
         elif clf_type == "xgb":
             try:
@@ -330,6 +350,97 @@ def loso_cv_simple(
     }
 
 
+def loso_cv_augmented(
+    features: Dict[str, np.ndarray],
+    labels: np.ndarray,
+    subject_ids: np.ndarray,
+    parent_map: Dict[str, str],
+    classifier_type: str = "ensemble",
+    pca_dim: int = 50,
+) -> Dict[str, float]:
+    """
+    LOSO CV that correctly handles augmented subjects.
+
+    When a real subject is held out for testing, all its augmented
+    children are also excluded from training to prevent data leakage.
+    Only real (non-augmented) subjects are evaluated.
+
+    Args:
+        parent_map: dict mapping each subject_id -> its parent (real) subject_id.
+                    Real subjects map to themselves.
+    """
+    # Identify real subjects (those that are their own parent)
+    real_subjects = sorted({sid for sid in set(subject_ids) if parent_map.get(sid, sid) == sid})
+
+    # Pre-build children sets for each real subject (avoid repeated O(n) scans)
+    children_of = {rs: set() for rs in real_subjects}
+    for sid, parent in parent_map.items():
+        if parent in children_of:
+            children_of[parent].add(sid)
+    for rs in real_subjects:
+        children_of[rs].add(rs)
+
+    # Pre-compute per-sample parent for fast boolean masking
+    sid_to_parent = np.array([parent_map.get(s, s) for s in subject_ids])
+
+    all_true, all_preds, all_probs = [], [], []
+
+    for held_out in real_subjects:
+        # Held-out: only the real subject's chunks (not augmented)
+        test_mask = subject_ids == held_out
+
+        # Training: exclude held-out subject AND all its augmented children
+        train_mask = sid_to_parent != held_out
+
+        if train_mask.sum() == 0 or test_mask.sum() == 0:
+            continue
+
+        train_feats = {k: v[train_mask] for k, v in features.items()}
+        test_feats = {k: v[test_mask] for k, v in features.items()}
+
+        clf = SimpleClassifier(classifier_type, pca_embedding_dim=pca_dim)
+        clf.fit(train_feats, labels[train_mask])
+
+        preds = clf.predict(test_feats)
+        probs = clf.predict_proba(test_feats)
+
+        subj_pred = int(np.mean(preds) >= 0.5)
+        subj_prob = float(np.mean(probs))
+        subj_true = int(labels[test_mask][0])
+
+        all_true.append(subj_true)
+        all_preds.append(subj_pred)
+        all_probs.append(subj_prob)
+
+        status = "OK" if subj_pred == subj_true else "WRONG"
+        print(f"  {held_out}: true={'PD' if subj_true else 'HC'} "
+              f"pred={'PD' if subj_pred else 'HC'} (p={subj_prob:.2f}) {status}")
+
+    all_true = np.array(all_true)
+    all_preds = np.array(all_preds)
+    all_probs = np.array(all_probs)
+
+    acc = accuracy_score(all_true, all_preds)
+    bal_acc = balanced_accuracy_score(all_true, all_preds)
+    f1 = f1_score(all_true, all_preds, zero_division=0)
+    try:
+        auc = roc_auc_score(all_true, all_probs)
+    except ValueError:
+        auc = 0.5
+
+    return {
+        "accuracy": acc,
+        "balanced_accuracy": bal_acc,
+        "f1_score": f1,
+        "auc_roc": auc,
+        "predictions": all_preds,
+        "true_labels": all_true,
+        "probabilities": all_probs,
+        "n_correct": int((all_preds == all_true).sum()),
+        "n_total": len(all_true),
+    }
+
+
 def get_feature_importance(
     features: Dict[str, np.ndarray],
     labels: np.ndarray,
@@ -410,3 +521,153 @@ def get_branch_standalone_accuracy(
         results[branch_name] = loso["balanced_accuracy"]
 
     return results
+
+
+def loso_cv_tuned(
+    features: Dict[str, np.ndarray],
+    labels: np.ndarray,
+    subject_ids: np.ndarray,
+    parent_map: Optional[Dict[str, str]] = None,
+    pca_dim: int = 50,
+) -> Dict[str, float]:
+    """
+    LOSO CV with per-fold hyperparameter tuning via inner stratified CV.
+
+    For each held-out subject:
+      1. Build training set (excluding held-out + augmented children)
+      2. Run inner 3-fold stratified CV to pick best (classifier, C/params)
+      3. Train best config on full training set, predict held-out
+
+    This avoids overfitting hyperparameters to the test set while finding
+    the best classifier per fold.
+    """
+    from sklearn.model_selection import StratifiedKFold
+
+    # Build parent map if not provided (all subjects are real)
+    if parent_map is None:
+        parent_map = {s: s for s in set(subject_ids)}
+
+    real_subjects = sorted({sid for sid in set(subject_ids)
+                            if parent_map.get(sid, sid) == sid})
+
+    # Pre-compute per-sample parent for fast masking
+    sid_to_parent = np.array([parent_map.get(s, s) for s in subject_ids])
+
+    # Pre-configured classifiers to try (no grid search — direct comparison)
+    def _make_candidates():
+        return [
+            ("RF_d5", RandomForestClassifier(
+                n_estimators=300, max_depth=5, min_samples_leaf=2,
+                class_weight="balanced", random_state=42)),
+            ("RF_d8", RandomForestClassifier(
+                n_estimators=300, max_depth=8, min_samples_leaf=3,
+                class_weight="balanced", random_state=42)),
+            ("GB_slow", GradientBoostingClassifier(
+                n_estimators=200, max_depth=3, learning_rate=0.05,
+                subsample=0.8, min_samples_leaf=3, random_state=42)),
+            ("GB_fast", GradientBoostingClassifier(
+                n_estimators=100, max_depth=3, learning_rate=0.1,
+                subsample=0.8, min_samples_leaf=3, random_state=42)),
+            ("GB_deep", GradientBoostingClassifier(
+                n_estimators=200, max_depth=5, learning_rate=0.05,
+                subsample=0.8, min_samples_leaf=5, random_state=42)),
+            ("LR_l1", LogisticRegression(
+                C=0.1, penalty="l1", solver="saga", max_iter=2000,
+                class_weight="balanced", random_state=42)),
+            ("LR_l2", LogisticRegression(
+                C=1.0, penalty="l2", solver="saga", max_iter=2000,
+                class_weight="balanced", random_state=42)),
+            ("SVM", SVC(
+                C=1.0, kernel="rbf", class_weight="balanced",
+                probability=True, random_state=42)),
+        ]
+
+    all_true, all_preds, all_probs = [], [], []
+    all_subjects, all_best_clfs = [], []
+
+    for fold_i, held_out in enumerate(real_subjects):
+        test_mask = subject_ids == held_out
+        train_mask = sid_to_parent != held_out
+
+        if train_mask.sum() == 0 or test_mask.sum() == 0:
+            continue
+
+        # Prepare features with per-branch scaling + PCA
+        clf_helper = SimpleClassifier("svm", pca_embedding_dim=pca_dim)
+        X_train = clf_helper.prepare_features(
+            {k: v[train_mask] for k, v in features.items()}, fit=True)
+        X_test = clf_helper.prepare_features(
+            {k: v[test_mask] for k, v in features.items()}, fit=False)
+        y_train = labels[train_mask]
+
+        # Inner 3-fold CV to pick best classifier config
+        inner_cv = StratifiedKFold(n_splits=3, shuffle=True, random_state=42)
+        best_score = -1
+        best_clf = None
+        best_name = ""
+
+        for name, clf in _make_candidates():
+            try:
+                scores = cross_val_score(
+                    clf, X_train, y_train,
+                    cv=inner_cv, scoring="balanced_accuracy",
+                )
+                mean_score = scores.mean()
+                if mean_score > best_score:
+                    best_score = mean_score
+                    best_name = name
+                    best_clf = clf
+            except Exception:
+                continue
+
+        # Refit best on full training set
+        best_clf.fit(X_train, y_train)
+
+        if best_clf is None:
+            continue
+
+        preds = best_clf.predict(X_test)
+        if hasattr(best_clf, "predict_proba"):
+            probs = best_clf.predict_proba(X_test)[:, 1]
+        else:
+            probs = best_clf.decision_function(X_test)
+
+        subj_pred = int(np.mean(preds) >= 0.5)
+        subj_prob = float(np.mean(probs))
+        subj_true = int(labels[test_mask][0])
+
+        all_true.append(subj_true)
+        all_preds.append(subj_pred)
+        all_probs.append(subj_prob)
+        all_subjects.append(held_out)
+        all_best_clfs.append(best_name)
+
+        status = "OK" if subj_pred == subj_true else "WRONG"
+        print(f"  {held_out}: true={'PD' if subj_true else 'HC'} "
+              f"pred={'PD' if subj_pred else 'HC'} (p={subj_prob:.2f}) [{best_name}] {status}")
+
+    all_true = np.array(all_true)
+    all_preds = np.array(all_preds)
+    all_probs = np.array(all_probs)
+
+    acc = accuracy_score(all_true, all_preds)
+    bal_acc = balanced_accuracy_score(all_true, all_preds)
+    f1 = f1_score(all_true, all_preds, zero_division=0)
+    try:
+        auc = roc_auc_score(all_true, all_probs)
+    except ValueError:
+        auc = 0.5
+
+    return {
+        "accuracy": acc,
+        "balanced_accuracy": bal_acc,
+        "f1_score": f1,
+        "auc_roc": auc,
+        "predictions": all_preds,
+        "true_labels": all_true,
+        "probabilities": all_probs,
+        "subject_ids": all_subjects,
+        "best_classifiers": all_best_clfs,
+        "n_correct": int((all_preds == all_true).sum()),
+        "n_total": len(all_true),
+    }

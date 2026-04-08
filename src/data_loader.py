@@ -710,6 +710,83 @@ def create_augmented_samples(
     return augmented
 
 
+# ---------------------------------------------------------------------------
+# Subject-Level Augmentation (creates "virtual subjects")
+# ---------------------------------------------------------------------------
+
+def augment_pitch_shift_fast(audio: np.ndarray, sr: int, n_steps: float) -> np.ndarray:
+    """
+    Fast pitch shift via FFT-based resampling (scipy).
+    Changes pitch by resampling to a shorter/longer length, then padding/truncating.
+    ~200x faster than librosa.effects.pitch_shift.
+    """
+    from scipy.signal import resample as scipy_resample
+    factor = 2 ** (n_steps / 12.0)
+    new_len = int(len(audio) / factor)
+    shifted = scipy_resample(audio, new_len)
+    if len(shifted) > len(audio):
+        shifted = shifted[:len(audio)]
+    elif len(shifted) < len(audio):
+        shifted = np.pad(shifted, (0, len(audio) - len(shifted)))
+    return shifted.astype(np.float32)
+
+
+def augment_add_noise(audio: np.ndarray, snr_db: float = 20.0) -> np.ndarray:
+    """Add white Gaussian noise at a given SNR."""
+    rms_signal = np.sqrt(np.mean(audio ** 2))
+    if rms_signal < 1e-8:
+        return audio
+    rms_noise = rms_signal / (10 ** (snr_db / 20))
+    noise = np.random.RandomState(42).normal(0, rms_noise, len(audio))
+    return (audio + noise).astype(np.float32)
+
+
+def augment_formant_shift(audio: np.ndarray, sr: int, shift_factor: float = 1.1) -> np.ndarray:
+    """
+    Shift formants by resampling.
+    shift_factor > 1.0 raises formants, < 1.0 lowers them.
+    Simulates vocal tract length differences between speakers.
+    """
+    from scipy.signal import resample as scipy_resample
+    new_len = int(len(audio) * shift_factor)
+    resampled = scipy_resample(audio, new_len)
+    if len(resampled) > len(audio):
+        resampled = resampled[:len(audio)]
+    elif len(resampled) < len(audio):
+        resampled = np.pad(resampled, (0, len(audio) - len(resampled)))
+    return resampled.astype(np.float32)
+
+
+def augment_speed_simple(audio: np.ndarray, sr: int, factor: float) -> np.ndarray:
+    """Fast speed change via resampling (changes pitch too, but that's fine for augmentation)."""
+    target_len = int(len(audio) / factor)
+    indices = np.linspace(0, len(audio) - 1, target_len)
+    result = np.interp(indices, np.arange(len(audio)), audio)
+    return result.astype(np.float32)
+
+
+# Each "virtual subject" profile: a consistent set of transforms
+# applied to ALL chunks of a real subject so the augmented subject
+# sounds like a coherent different speaker.
+# Using fast transforms only — no librosa.effects.pitch_shift.
+SUBJECT_AUG_PROFILES = [
+    {"name": "aug_pitch_up",   "fn": lambda a, sr: augment_pitch_shift_fast(a, sr, n_steps=1.5)},
+    {"name": "aug_pitch_down", "fn": lambda a, sr: augment_pitch_shift_fast(a, sr, n_steps=-1.5)},
+    {"name": "aug_noisy",      "fn": lambda a, sr: augment_add_noise(a, snr_db=18.0)},
+    {"name": "aug_formant_up", "fn": lambda a, sr: augment_formant_shift(a, sr, shift_factor=1.12)},
+    {"name": "aug_formant_dn", "fn": lambda a, sr: augment_formant_shift(a, sr, shift_factor=0.90)},
+]
+
+
+def get_parent_subject_id(subject_id: str) -> str:
+    """Return the real (parent) subject ID for an augmented subject, or itself if real."""
+    for profile in SUBJECT_AUG_PROFILES:
+        suffix = f"_{profile['name']}"
+        if subject_id.endswith(suffix):
+            return subject_id[: -len(suffix)]
+    return subject_id
+
+
 def voice_activity_detection(
     audio: np.ndarray,
     sr: int,

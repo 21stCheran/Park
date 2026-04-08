@@ -10,6 +10,8 @@ Usage:
   python run_pipeline.py --exp 1 2    # Run experiments 1 and 2
   python run_pipeline.py --exp 1 4    # Run experiments 1 and 4
   python run_pipeline.py --exp 5      # Cross-dataset comparison (MDVR vs Italian PVS)
+  python run_pipeline.py --exp 6      # Augmented subjects + ensemble (best accuracy)
+  python run_pipeline.py --exp 7      # Tuned LOSO with per-fold hyperparameter search
 
 Experiments:
   1  Simple Classifiers on Segmented MDVR-KCL (saves model + plots to outputs/)
@@ -17,6 +19,8 @@ Experiments:
   3  UCI Early Biomarkers Dataset (independent validation)
   4  Multi-Modal: MDVR + Figshare sustained vowels (comparison + stacking)
   5  Cross-Dataset Comparison: MDVR vs Italian PVS (within, across, combined)
+  6  Augmented Subjects + Ensemble Classifier (all datasets, push toward 90%)
+  7  Tuned LOSO with per-fold hyperparameter search (best accuracy)
 
 The saved model (outputs/classifier.pkl) and visualizations come from Experiment 1.
 LOSO results (Experiment 2) are the primary accuracy metric for the paper.
@@ -43,6 +47,7 @@ from src.data_loader import (
     scan_all_datasets, create_splits, load_and_preprocess,
     create_augmented_samples, loso_cv_splits, load_oxford_features,
     load_uci_early_biomarkers,
+    SUBJECT_AUG_PROFILES, get_parent_subject_id,
 )
 from src.feature_extraction import (
     ClassicalFeatureExtractor,
@@ -56,7 +61,7 @@ from src.evaluate import Evaluator
 from src.simple_classifier import (
     SimpleClassifier, compare_classifiers,
     get_feature_importance, get_branch_standalone_accuracy,
-    loso_cv_simple,
+    loso_cv_simple, loso_cv_augmented, loso_cv_tuned,
 )
 from sklearn.metrics import (
     accuracy_score, balanced_accuracy_score, f1_score,
@@ -64,17 +69,64 @@ from sklearn.metrics import (
 )
 
 
+# Batch size for wav2vec2 GPU inference.
+# RTX 4060 (8GB VRAM) with 15s@16kHz chunks: 16 is safe for inference.
+EMBEDDING_BATCH_SIZE = 16
+
+
+def _load_sample_audio(sample, config):
+    """Load and preprocess audio for a single sample."""
+    if sample.chunk_idx >= 0:
+        duration = sample.chunk_end - sample.chunk_start
+        return load_and_preprocess(
+            sample.file_path, config.audio,
+            offset=sample.chunk_start, duration=duration,
+        )
+    return load_and_preprocess(sample.file_path, config.audio)
+
+
+def _extract_cpu_features(audio, classical_ext, articulatory_ext, glottal_ext):
+    """Extract the three CPU-bound feature branches."""
+    classical = classical_ext.extract(audio)
+    articulatory = articulatory_ext.extract(audio)
+    glottal = glottal_ext.extract(audio)
+    return classical["all"], articulatory["all"], glottal["all"]
+
+
+def _flush_embedding_batch(pending, embedding_ext, sr, cache, results_map):
+    """Run batched GPU embedding extraction for pending items and cache results."""
+    if not pending:
+        return
+    audio_list = [item["audio"] for item in pending]
+    embeddings = embedding_ext.extract_batch(audio_list, sr=sr)  # (B, 768)
+    for item, emb in zip(pending, embeddings):
+        feats = {
+            "classical": item["classical"],
+            "embedding": emb,
+            "articulatory": item["articulatory"],
+            "glottal": item["glottal"],
+        }
+        cache.save(item["cache_key"], feats)
+        results_map[item["cache_key"]] = feats
+    pending.clear()
+
+
 def extract_features_for_samples(
     samples, config, cache, classical_ext, embedding_ext,
     articulatory_ext, glottal_ext, split_name, augment=False,
 ):
-    """Extract features for a list of samples, with optional augmentation."""
+    """Extract features for a list of samples, with batched GPU embedding extraction."""
     all_c, all_e, all_a, all_g = [], [], [], []
     all_labels, all_severities, all_subject_ids = [], [], []
     skipped = 0
+    sr = config.audio.sample_rate
+
+    # Pending items waiting for batched embedding extraction
+    pending_embed = []
+    # Map cache_key -> features (for items just extracted this run)
+    just_extracted = {}
 
     for i, sample in enumerate(samples):
-        # Include chunk index in cache key for segmented samples
         if sample.chunk_idx >= 0:
             cache_key = f"{sample.dataset}_{sample.subject_id}_{sample.speech_task}_c{sample.chunk_idx}"
         else:
@@ -82,37 +134,61 @@ def extract_features_for_samples(
         label = 1 if sample.is_pd else 0
         severity = sample.hoehn_yahr
 
-        if i % 20 == 0 or i == len(samples) - 1:
+        if i % 50 == 0 or i == len(samples) - 1:
             print(f"  [{split_name}] {i+1}/{len(samples)}...", flush=True)
 
-        # Try cache first
         if cache.has(cache_key):
             feats = cache.load(cache_key)
+        elif cache_key in just_extracted:
+            feats = just_extracted[cache_key]
         else:
-            # Load chunk or full recording
-            if sample.chunk_idx >= 0:
-                duration = sample.chunk_end - sample.chunk_start
-                audio = load_and_preprocess(
-                    sample.file_path, config.audio,
-                    offset=sample.chunk_start, duration=duration,
-                )
-            else:
-                audio = load_and_preprocess(sample.file_path, config.audio)
-
+            audio = _load_sample_audio(sample, config)
             if audio is None:
                 skipped += 1
                 continue
             try:
-                feats = extract_all_features(
-                    audio, config,
-                    classical_ext, embedding_ext,
-                    articulatory_ext, glottal_ext,
-                )
-                cache.save(cache_key, feats)
+                c, a, g = _extract_cpu_features(audio, classical_ext, articulatory_ext, glottal_ext)
             except Exception as ex:
-                print(f"    ERROR on {sample.file_path.name}: {ex}")
+                print(f"    ERROR (CPU features) on {sample.file_path.name}: {ex}")
                 skipped += 1
                 continue
+
+            # Queue for batched GPU embedding extraction
+            pending_embed.append({
+                "audio": audio,
+                "cache_key": cache_key,
+                "classical": c, "articulatory": a, "glottal": g,
+            })
+
+            if len(pending_embed) >= EMBEDDING_BATCH_SIZE:
+                _flush_embedding_batch(pending_embed, embedding_ext, sr, cache, just_extracted)
+
+            # We need to come back and collect this sample's features after flush
+            if cache_key not in just_extracted:
+                # Not yet flushed — will be collected on next flush or final flush
+                # Defer appending to output lists
+                # We still need to track that this sample exists
+                all_labels.append(label)
+                all_severities.append(severity)
+                all_subject_ids.append(sample.subject_id)
+                all_c.append(cache_key)  # placeholder, replaced below
+                all_e.append(None)
+                all_a.append(None)
+                all_g.append(None)
+
+                # Handle augmentation for uncached samples
+                if augment:
+                    _queue_augmentation(
+                        sample, cache_key, audio, config, cache, just_extracted,
+                        pending_embed, embedding_ext, sr,
+                        classical_ext, articulatory_ext, glottal_ext,
+                        all_c, all_e, all_a, all_g,
+                        all_labels, all_severities, all_subject_ids,
+                        label, severity,
+                    )
+                continue
+            else:
+                feats = just_extracted[cache_key]
 
         all_c.append(feats["classical"])
         all_e.append(feats["embedding"])
@@ -122,52 +198,51 @@ def extract_features_for_samples(
         all_severities.append(severity)
         all_subject_ids.append(sample.subject_id)
 
-        # Augmentation (train only)
+        # Augmentation (train only) — cached path
         if augment:
-            aug_cache_key_1 = f"{cache_key}_aug_slow"
-            aug_cache_key_2 = f"{cache_key}_aug_fast"
-            aug_cache_key_3 = f"{cache_key}_aug_mask"
+            _collect_cached_augmentation(
+                cache_key, sample, config, cache, just_extracted,
+                pending_embed, embedding_ext, sr,
+                classical_ext, articulatory_ext, glottal_ext,
+                all_c, all_e, all_a, all_g,
+                all_labels, all_severities, all_subject_ids,
+                label, severity,
+            )
 
-            if cache.has(aug_cache_key_1):
-                for ak in [aug_cache_key_1, aug_cache_key_2, aug_cache_key_3]:
-                    if cache.has(ak):
-                        af = cache.load(ak)
-                        all_c.append(af["classical"])
-                        all_e.append(af["embedding"])
-                        all_a.append(af["articulatory"])
-                        all_g.append(af["glottal"])
-                        all_labels.append(label)
-                        all_severities.append(severity)
-                        all_subject_ids.append(sample.subject_id)
+    # Final flush of any remaining pending embeddings
+    _flush_embedding_batch(pending_embed, embedding_ext, sr, cache, just_extracted)
+
+    # Resolve any placeholder entries (cache_key strings instead of arrays)
+    for idx in range(len(all_c)):
+        if isinstance(all_c[idx], str):
+            key = all_c[idx]
+            if key in just_extracted:
+                feats = just_extracted[key]
+                all_c[idx] = feats["classical"]
+                all_e[idx] = feats["embedding"]
+                all_a[idx] = feats["articulatory"]
+                all_g[idx] = feats["glottal"]
+            elif cache.has(key):
+                feats = cache.load(key)
+                all_c[idx] = feats["classical"]
+                all_e[idx] = feats["embedding"]
+                all_a[idx] = feats["articulatory"]
+                all_g[idx] = feats["glottal"]
             else:
-                if sample.chunk_idx >= 0:
-                    duration = sample.chunk_end - sample.chunk_start
-                    audio = load_and_preprocess(
-                        sample.file_path, config.audio,
-                        offset=sample.chunk_start, duration=duration,
-                    )
-                else:
-                    audio = load_and_preprocess(sample.file_path, config.audio)
-                if audio is not None:
-                    aug_audios = create_augmented_samples(audio, config.audio.sample_rate)
-                    aug_keys = [aug_cache_key_1, aug_cache_key_2, aug_cache_key_3]
-                    for aug_audio, ak in zip(aug_audios, aug_keys):
-                        try:
-                            af = extract_all_features(
-                                aug_audio, config,
-                                classical_ext, embedding_ext,
-                                articulatory_ext, glottal_ext,
-                            )
-                            cache.save(ak, af)
-                            all_c.append(af["classical"])
-                            all_e.append(af["embedding"])
-                            all_a.append(af["articulatory"])
-                            all_g.append(af["glottal"])
-                            all_labels.append(label)
-                            all_severities.append(severity)
-                            all_subject_ids.append(sample.subject_id)
-                        except Exception:
-                            pass
+                # Should not happen, but skip
+                all_c[idx] = None
+
+    # Filter out any Nones (failed extractions)
+    valid = [idx for idx in range(len(all_c)) if all_c[idx] is not None]
+    if len(valid) < len(all_c):
+        skipped += len(all_c) - len(valid)
+        all_c = [all_c[i] for i in valid]
+        all_e = [all_e[i] for i in valid]
+        all_a = [all_a[i] for i in valid]
+        all_g = [all_g[i] for i in valid]
+        all_labels = [all_labels[i] for i in valid]
+        all_severities = [all_severities[i] for i in valid]
+        all_subject_ids = [all_subject_ids[i] for i in valid]
 
     if skipped:
         print(f"  [{split_name}] Skipped {skipped} samples")
@@ -182,6 +257,100 @@ def extract_features_for_samples(
         "glottal": np.stack(all_g),
     }
     return features, np.array(all_labels), np.array(all_severities), np.array(all_subject_ids)
+
+
+def _collect_cached_augmentation(
+    cache_key, sample, config, cache, just_extracted,
+    pending_embed, embedding_ext, sr,
+    classical_ext, articulatory_ext, glottal_ext,
+    all_c, all_e, all_a, all_g,
+    all_labels, all_severities, all_subject_ids,
+    label, severity,
+):
+    """Handle augmentation for a sample (cached or needs extraction)."""
+    aug_keys = [f"{cache_key}_aug_slow", f"{cache_key}_aug_fast", f"{cache_key}_aug_mask"]
+
+    if cache.has(aug_keys[0]):
+        for ak in aug_keys:
+            if cache.has(ak):
+                af = cache.load(ak)
+                all_c.append(af["classical"])
+                all_e.append(af["embedding"])
+                all_a.append(af["articulatory"])
+                all_g.append(af["glottal"])
+                all_labels.append(label)
+                all_severities.append(severity)
+                all_subject_ids.append(sample.subject_id)
+    else:
+        audio = _load_sample_audio(sample, config)
+        if audio is not None:
+            aug_audios = create_augmented_samples(audio, config.audio.sample_rate)
+            for aug_audio, ak in zip(aug_audios, aug_keys):
+                try:
+                    c, a, g = _extract_cpu_features(aug_audio, classical_ext, articulatory_ext, glottal_ext)
+                    pending_embed.append({
+                        "audio": aug_audio,
+                        "cache_key": ak,
+                        "classical": c, "articulatory": a, "glottal": g,
+                    })
+                    if len(pending_embed) >= EMBEDDING_BATCH_SIZE:
+                        _flush_embedding_batch(pending_embed, embedding_ext, sr, cache, just_extracted)
+
+                    all_labels.append(label)
+                    all_severities.append(severity)
+                    all_subject_ids.append(sample.subject_id)
+                    all_c.append(ak)  # placeholder
+                    all_e.append(None)
+                    all_a.append(None)
+                    all_g.append(None)
+                except Exception:
+                    pass
+
+
+def _queue_augmentation(
+    sample, cache_key, audio, config, cache, just_extracted,
+    pending_embed, embedding_ext, sr,
+    classical_ext, articulatory_ext, glottal_ext,
+    all_c, all_e, all_a, all_g,
+    all_labels, all_severities, all_subject_ids,
+    label, severity,
+):
+    """Queue augmented samples for batched extraction."""
+    aug_keys = [f"{cache_key}_aug_slow", f"{cache_key}_aug_fast", f"{cache_key}_aug_mask"]
+
+    if cache.has(aug_keys[0]):
+        for ak in aug_keys:
+            if cache.has(ak):
+                af = cache.load(ak)
+                all_c.append(af["classical"])
+                all_e.append(af["embedding"])
+                all_a.append(af["articulatory"])
+                all_g.append(af["glottal"])
+                all_labels.append(label)
+                all_severities.append(severity)
+                all_subject_ids.append(sample.subject_id)
+    else:
+        aug_audios = create_augmented_samples(audio, config.audio.sample_rate)
+        for aug_audio, ak in zip(aug_audios, aug_keys):
+            try:
+                c, a, g = _extract_cpu_features(aug_audio, classical_ext, articulatory_ext, glottal_ext)
+                pending_embed.append({
+                    "audio": aug_audio,
+                    "cache_key": ak,
+                    "classical": c, "articulatory": a, "glottal": g,
+                })
+                if len(pending_embed) >= EMBEDDING_BATCH_SIZE:
+                    _flush_embedding_batch(pending_embed, embedding_ext, sr, cache, just_extracted)
+
+                all_labels.append(label)
+                all_severities.append(severity)
+                all_subject_ids.append(sample.subject_id)
+                all_c.append(ak)  # placeholder
+                all_e.append(None)
+                all_a.append(None)
+                all_g.append(None)
+            except Exception:
+                pass
 
 
 def filter_by_dataset(samples, dataset_name=None):
@@ -238,7 +407,7 @@ def run_simple_classifier_segmented(config, device, dataset_name="mdvr_kcl"):
     print("\n=== Extracting features ===")
     cache = FeatureCache(PROJECT_ROOT / "cache")
     classical_ext = ClassicalFeatureExtractor(config.classical, config.audio.sample_rate)
-    embedding_ext = SpeechEmbeddingExtractor(config.embedding, device=device)
+    embedding_ext = SpeechEmbeddingExtractor(config.embedding, device=device, lazy=True)
     articulatory_ext = ArticulatoryFeatureExtractor(config.articulatory, config.audio.sample_rate)
     glottal_ext = GlottalFeatureExtractor(config.glottal, config.audio.sample_rate)
 
@@ -425,7 +594,7 @@ def run_loso_simple(config, device, dataset_name="mdvr_kcl"):
     print("\n--- Extracting features for all chunks ---")
     cache = FeatureCache(PROJECT_ROOT / "cache")
     classical_ext = ClassicalFeatureExtractor(config.classical, config.audio.sample_rate)
-    embedding_ext = SpeechEmbeddingExtractor(config.embedding, device=device)
+    embedding_ext = SpeechEmbeddingExtractor(config.embedding, device=device, lazy=True)
     articulatory_ext = ArticulatoryFeatureExtractor(config.articulatory, config.audio.sample_rate)
     glottal_ext = GlottalFeatureExtractor(config.glottal, config.audio.sample_rate)
 
@@ -955,7 +1124,7 @@ def run_multimodal_experiment(config, device):
     # Feature extractors (shared)
     cache = FeatureCache(PROJECT_ROOT / "cache")
     classical_ext = ClassicalFeatureExtractor(config.classical, config.audio.sample_rate)
-    embedding_ext = SpeechEmbeddingExtractor(config.embedding, device=device)
+    embedding_ext = SpeechEmbeddingExtractor(config.embedding, device=device, lazy=True)
     articulatory_ext = ArticulatoryFeatureExtractor(config.articulatory, config.audio.sample_rate)
     glottal_ext = GlottalFeatureExtractor(config.glottal, config.audio.sample_rate)
 
@@ -1336,7 +1505,7 @@ def run_cross_dataset_experiment(config, device):
     print("\n--- Extracting features (cached after first run) ---")
     cache = FeatureCache(PROJECT_ROOT / "cache")
     classical_ext = ClassicalFeatureExtractor(config.classical, config.audio.sample_rate)
-    embedding_ext = SpeechEmbeddingExtractor(config.embedding, device=device)
+    embedding_ext = SpeechEmbeddingExtractor(config.embedding, device=device, lazy=True)
     articulatory_ext = ArticulatoryFeatureExtractor(config.articulatory, config.audio.sample_rate)
     glottal_ext = GlottalFeatureExtractor(config.glottal, config.audio.sample_rate)
 
@@ -1524,6 +1693,781 @@ def run_cross_dataset_experiment(config, device):
     print(f"  Saved: {output_dir / 'cross_dataset_comparison.png'}")
 
 
+# =========================================================================
+# EXPERIMENT 6: Augmented Subject Training + Ensemble + All Datasets
+# =========================================================================
+
+def _process_one_aug_sample(args):
+    """Worker function for parallel augmented CPU feature extraction.
+    Runs in a subprocess — cannot share GPU model or extractors.
+    Returns (cache_key, aug_audio, classical, articulatory, glottal) or None on failure.
+    """
+    sample_path, chunk_start, chunk_end, chunk_idx, aug_fn_name, aug_fn_args, cache_key, audio_config, classical_config, articulatory_config, glottal_config, sr = args
+    try:
+        from src.data_loader import load_and_preprocess
+        from src.feature_extraction import ClassicalFeatureExtractor, ArticulatoryFeatureExtractor, GlottalFeatureExtractor
+        from src.data_loader import (
+            augment_pitch_shift_fast, augment_add_noise, augment_formant_shift,
+        )
+
+        # Load audio
+        if chunk_idx >= 0:
+            duration = chunk_end - chunk_start
+            audio = load_and_preprocess(sample_path, audio_config, offset=chunk_start, duration=duration)
+        else:
+            audio = load_and_preprocess(sample_path, audio_config)
+        if audio is None:
+            return None
+
+        # Apply augmentation
+        AUG_FN_MAP = {
+            "aug_pitch_up": lambda a: augment_pitch_shift_fast(a, sr, n_steps=1.5),
+            "aug_pitch_down": lambda a: augment_pitch_shift_fast(a, sr, n_steps=-1.5),
+            "aug_noisy": lambda a: augment_add_noise(a, snr_db=18.0),
+            "aug_formant_up": lambda a: augment_formant_shift(a, sr, shift_factor=1.12),
+            "aug_formant_dn": lambda a: augment_formant_shift(a, sr, shift_factor=0.90),
+        }
+        aug_audio = AUG_FN_MAP[aug_fn_name](audio)
+
+        # CPU features
+        cext = ClassicalFeatureExtractor(classical_config, sr)
+        aext = ArticulatoryFeatureExtractor(articulatory_config, sr)
+        gext = GlottalFeatureExtractor(glottal_config, sr)
+        c = cext.extract(aug_audio)["all"]
+        a = aext.extract(aug_audio)["all"]
+        g = gext.extract(aug_audio)["all"]
+
+        return (cache_key, aug_audio, c, a, g)
+    except Exception:
+        return None
+
+
+def _create_augmented_features(
+    samples, config, cache, classical_ext, embedding_ext,
+    articulatory_ext, glottal_ext, sr,
+):
+    """
+    Create augmented "virtual subjects" from real samples.
+
+    For each real subject, applies each augmentation profile to ALL their
+    chunks consistently, creating a new subject_id like "ID02_aug_pitch_up".
+    Uses parallel CPU extraction + batched GPU embedding for speed.
+    Returns (features_dict, labels, severities, subject_ids, parent_map).
+    """
+    from concurrent.futures import ProcessPoolExecutor, as_completed
+    from src.data_loader import SUBJECT_AUG_PROFILES
+
+    # Group samples by subject
+    subject_samples = {}
+    for s in samples:
+        subject_samples.setdefault(s.subject_id, []).append(s)
+
+    aug_c, aug_e, aug_a, aug_g = [], [], [], []
+    aug_labels, aug_sevs, aug_sids = [], [], []
+    parent_map = {}
+
+    for sid in subject_samples:
+        parent_map[sid] = sid
+
+    # Build work items: all (sample, profile) pairs that aren't cached
+    work_items = []  # (args_tuple, virtual_sid, label, severity)
+    cached_items = []  # (feats, virtual_sid, label, severity)
+
+    for profile in SUBJECT_AUG_PROFILES:
+        aug_name = profile["name"]
+        for real_sid, slist in subject_samples.items():
+            virtual_sid = f"{real_sid}_{aug_name}"
+            parent_map[virtual_sid] = real_sid
+            label = 1 if slist[0].is_pd else 0
+            severity = slist[0].hoehn_yahr
+
+            for sample in slist:
+                if sample.chunk_idx >= 0:
+                    cache_key = (f"{sample.dataset}_{sample.subject_id}_"
+                                 f"{sample.speech_task}_c{sample.chunk_idx}_{aug_name}")
+                else:
+                    cache_key = f"{sample.dataset}_{sample.subject_id}_{sample.speech_task}_{aug_name}"
+
+                if cache.has(cache_key):
+                    feats = cache.load(cache_key)
+                    cached_items.append((feats, virtual_sid, label, severity))
+                else:
+                    args = (
+                        sample.file_path, sample.chunk_start, sample.chunk_end,
+                        sample.chunk_idx, aug_name, None, cache_key,
+                        config.audio, config.classical, config.articulatory,
+                        config.glottal, sr,
+                    )
+                    work_items.append((args, virtual_sid, label, severity))
+
+    print(f"  {len(cached_items)} cached, {len(work_items)} to extract", flush=True)
+
+    # Add cached items directly
+    for feats, vsid, label, sev in cached_items:
+        aug_c.append(feats["classical"])
+        aug_e.append(feats["embedding"])
+        aug_a.append(feats["articulatory"])
+        aug_g.append(feats["glottal"])
+        aug_labels.append(label)
+        aug_sevs.append(sev)
+        aug_sids.append(vsid)
+
+    if not work_items:
+        if not aug_c:
+            return None, None, None, None, parent_map
+        features = {
+            "classical": np.stack(aug_c),
+            "embedding": np.stack(aug_e),
+            "articulatory": np.stack(aug_a),
+            "glottal": np.stack(aug_g),
+        }
+        return features, np.array(aug_labels), np.array(aug_sevs), np.array(aug_sids), parent_map
+
+    # Process uncached items: parallel CPU extraction, then batched GPU embeddings
+    n_workers = min(8, len(work_items))
+    print(f"  Extracting {len(work_items)} augmented samples ({n_workers} CPU workers + GPU batching)...", flush=True)
+
+    # Collect CPU results in chunks, flush GPU in batches
+    pending_gpu = []  # (aug_audio, cache_key, c, a, g, vsid, label, sev)
+    just_extracted = {}
+    done_count = 0
+
+    with ProcessPoolExecutor(max_workers=n_workers) as pool:
+        futures = {}
+        for item_args, vsid, label, sev in work_items:
+            fut = pool.submit(_process_one_aug_sample, item_args)
+            futures[fut] = (vsid, label, sev)
+
+        for fut in as_completed(futures):
+            vsid, label, sev = futures[fut]
+            result = fut.result()
+            done_count += 1
+
+            if done_count % 100 == 0:
+                print(f"    [{done_count}/{len(work_items)}] CPU done, "
+                      f"{len(pending_gpu)} pending GPU...", flush=True)
+
+            if result is None:
+                continue
+
+            cache_key, aug_audio, c, a, g = result
+            pending_gpu.append((aug_audio, cache_key, c, a, g, vsid, label, sev))
+
+            # Flush GPU batch
+            if len(pending_gpu) >= EMBEDDING_BATCH_SIZE:
+                audio_list = [item[0] for item in pending_gpu]
+                embeddings = embedding_ext.extract_batch(audio_list, sr=sr)
+                for item, emb in zip(pending_gpu, embeddings):
+                    _, ck, ci, ai, gi, vi, li, si = item
+                    feats = {"classical": ci, "embedding": emb, "articulatory": ai, "glottal": gi}
+                    cache.save(ck, feats)
+                    aug_c.append(ci)
+                    aug_e.append(emb)
+                    aug_a.append(ai)
+                    aug_g.append(gi)
+                    aug_labels.append(li)
+                    aug_sevs.append(si)
+                    aug_sids.append(vi)
+                pending_gpu.clear()
+
+    # Final GPU flush
+    if pending_gpu:
+        audio_list = [item[0] for item in pending_gpu]
+        embeddings = embedding_ext.extract_batch(audio_list, sr=sr)
+        for item, emb in zip(pending_gpu, embeddings):
+            _, ck, ci, ai, gi, vi, li, si = item
+            feats = {"classical": ci, "embedding": emb, "articulatory": ai, "glottal": gi}
+            cache.save(ck, feats)
+            aug_c.append(ci)
+            aug_e.append(emb)
+            aug_a.append(ai)
+            aug_g.append(gi)
+            aug_labels.append(li)
+            aug_sevs.append(si)
+            aug_sids.append(vi)
+        pending_gpu.clear()
+
+    if not aug_c:
+        return None, None, None, None, parent_map
+
+    print(f"  Total augmented chunks: {len(aug_c)}", flush=True)
+
+    features = {
+        "classical": np.stack(aug_c),
+        "embedding": np.stack(aug_e),
+        "articulatory": np.stack(aug_a),
+        "glottal": np.stack(aug_g),
+    }
+    return features, np.array(aug_labels), np.array(aug_sevs), np.array(aug_sids), parent_map
+
+
+def run_augmented_experiment(config, device):
+    """
+    Experiment 6: Augmented subjects + ensemble classifier + all datasets.
+
+    Tests:
+      A) MDVR LOSO baseline (ensemble, no augmentation)
+      B) MDVR LOSO with augmented virtual subjects (ensemble)
+      C) Italian PVS LOSO (ensemble, no augmentation)
+      D) MDVR+IPVS combined LOSO with augmentation (ensemble)
+      E) MDVR+IPVS+Figshare combined LOSO with augmentation (ensemble)
+
+    Augmented subjects are excluded from test set; when a real subject is
+    held out, all its augmented children are also removed from training.
+    """
+    import csv as csv_mod
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    print("\n=== Augmented Subject Training + Ensemble Classifier ===")
+    print("Goal: improve accuracy toward 90% via more training data + ensemble\n")
+
+    output_dir = Path(config.data.output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    sr = config.audio.sample_rate
+
+    # --- Scan datasets ---
+    all_samples = scan_all_datasets(
+        PROJECT_ROOT / "data",
+        segment=True,
+        chunk_duration=15.0,
+        chunk_overlap=5.0,
+    )
+
+    mdvr_samples = [s for s in all_samples if s.dataset == "mdvr_kcl"]
+    ipvs_samples = [s for s in all_samples if s.dataset == "italian_pvs"]
+    fig_samples = [s for s in all_samples if s.dataset == "figshare"]
+
+    print(f"MDVR-KCL: {len(mdvr_samples)} chunks, {len(set(s.subject_id for s in mdvr_samples))} subjects")
+    print(f"Italian PVS: {len(ipvs_samples)} chunks, {len(set(s.subject_id for s in ipvs_samples))} subjects")
+    print(f"Figshare: {len(fig_samples)} samples, {len(set(s.subject_id for s in fig_samples))} subjects")
+
+    # --- Extract real features ---
+    print("\n--- Extracting real features (cached) ---")
+    cache = FeatureCache(PROJECT_ROOT / "cache")
+    classical_ext = ClassicalFeatureExtractor(config.classical, config.audio.sample_rate)
+    embedding_ext = SpeechEmbeddingExtractor(config.embedding, device=device, lazy=True)
+    articulatory_ext = ArticulatoryFeatureExtractor(config.articulatory, config.audio.sample_rate)
+    glottal_ext = GlottalFeatureExtractor(config.glottal, config.audio.sample_rate)
+
+    t0 = time.time()
+
+    mdvr_feats, mdvr_labels, mdvr_sev, mdvr_sids = _extract_dataset_features(
+        mdvr_samples, config, cache, classical_ext, embedding_ext,
+        articulatory_ext, glottal_ext, "mdvr",
+    )
+    ipvs_feats, ipvs_labels, ipvs_sev, ipvs_sids = _extract_dataset_features(
+        ipvs_samples, config, cache, classical_ext, embedding_ext,
+        articulatory_ext, glottal_ext, "ipvs",
+    )
+    fig_feats, fig_labels, fig_sev, fig_sids = (None, None, None, None)
+    if fig_samples:
+        fig_feats, fig_labels, fig_sev, fig_sids = _extract_dataset_features(
+            fig_samples, config, cache, classical_ext, embedding_ext,
+            articulatory_ext, glottal_ext, "figshare",
+        )
+
+    # --- Create augmented subjects for MDVR ---
+    print("\n--- Creating augmented virtual subjects (MDVR) ---")
+    mdvr_aug_feats, mdvr_aug_labels, mdvr_aug_sev, mdvr_aug_sids, mdvr_parent_map = \
+        _create_augmented_features(
+            mdvr_samples, config, cache, classical_ext, embedding_ext,
+            articulatory_ext, glottal_ext, sr,
+        )
+
+    # --- Create augmented subjects for IPVS ---
+    print("\n--- Creating augmented virtual subjects (IPVS) ---")
+    ipvs_aug_feats, ipvs_aug_labels, ipvs_aug_sev, ipvs_aug_sids, ipvs_parent_map = \
+        _create_augmented_features(
+            ipvs_samples, config, cache, classical_ext, embedding_ext,
+            articulatory_ext, glottal_ext, sr,
+        )
+
+    print(f"\nFeature extraction + augmentation took {time.time() - t0:.1f}s")
+
+    if mdvr_feats is None:
+        print("ERROR: MDVR feature extraction failed")
+        return
+
+    results = {}
+
+    # Helper to merge real + augmented features
+    def _merge_real_aug(real_feats, real_labels, real_sids,
+                        aug_feats, aug_labels, aug_sids):
+        if aug_feats is None:
+            return real_feats, real_labels, real_sids
+        merged_feats = {k: np.vstack([real_feats[k], aug_feats[k]]) for k in real_feats}
+        merged_labels = np.concatenate([real_labels, aug_labels])
+        merged_sids = np.concatenate([real_sids, aug_sids])
+        return merged_feats, merged_labels, merged_sids
+
+    # --- A) MDVR baseline (ensemble, no augmentation) ---
+    print("\n" + "=" * 60)
+    print("A) MDVR LOSO — Ensemble, No Augmentation (baseline)")
+    print("=" * 60)
+    t_a = time.time()
+    mdvr_base = loso_cv_simple(
+        mdvr_feats, mdvr_labels, mdvr_sids,
+        classifier_type="ensemble", pca_dim=50,
+    )
+    results["A_MDVR_ensemble_base"] = mdvr_base
+    print(f"\n  Acc={mdvr_base['accuracy']:.4f} BalAcc={mdvr_base['balanced_accuracy']:.4f} "
+          f"AUC={mdvr_base['auc_roc']:.4f} ({mdvr_base['n_correct']}/{mdvr_base['n_total']}) "
+          f"[{time.time()-t_a:.1f}s]")
+
+    # --- B) MDVR with augmented subjects (ensemble) ---
+    print("\n" + "=" * 60)
+    print("B) MDVR LOSO — Ensemble + Augmented Subjects")
+    print("=" * 60)
+    t_b = time.time()
+    mdvr_merged_feats, mdvr_merged_labels, mdvr_merged_sids = _merge_real_aug(
+        mdvr_feats, mdvr_labels, mdvr_sids,
+        mdvr_aug_feats, mdvr_aug_labels, mdvr_aug_sids,
+    )
+    n_real = len(set(mdvr_sids))
+    n_virtual = len(set(mdvr_aug_sids)) if mdvr_aug_sids is not None else 0
+    print(f"  {n_real} real + {n_virtual} virtual subjects, "
+          f"{len(mdvr_merged_labels)} total chunks")
+
+    mdvr_aug_result = loso_cv_augmented(
+        mdvr_merged_feats, mdvr_merged_labels, mdvr_merged_sids,
+        parent_map=mdvr_parent_map,
+        classifier_type="ensemble", pca_dim=50,
+    )
+    results["B_MDVR_ensemble_aug"] = mdvr_aug_result
+    print(f"\n  Acc={mdvr_aug_result['accuracy']:.4f} BalAcc={mdvr_aug_result['balanced_accuracy']:.4f} "
+          f"AUC={mdvr_aug_result['auc_roc']:.4f} ({mdvr_aug_result['n_correct']}/{mdvr_aug_result['n_total']}) "
+          f"[{time.time()-t_b:.1f}s]")
+
+    # --- C) Italian PVS LOSO (ensemble, no augmentation) ---
+    print("\n" + "=" * 60)
+    print("C) Italian PVS LOSO — Ensemble, No Augmentation")
+    print("=" * 60)
+    t_c = time.time()
+    if ipvs_feats is not None:
+        ipvs_base = loso_cv_simple(
+            ipvs_feats, ipvs_labels, ipvs_sids,
+            classifier_type="ensemble", pca_dim=50,
+        )
+        results["C_IPVS_ensemble_base"] = ipvs_base
+        print(f"\n  Acc={ipvs_base['accuracy']:.4f} BalAcc={ipvs_base['balanced_accuracy']:.4f} "
+              f"AUC={ipvs_base['auc_roc']:.4f} ({ipvs_base['n_correct']}/{ipvs_base['n_total']}) "
+              f"[{time.time()-t_c:.1f}s]")
+    else:
+        print("  Italian PVS dataset not available")
+
+    # --- D) MDVR + IPVS combined with augmentation (ensemble) ---
+    print("\n" + "=" * 60)
+    print("D) MDVR + IPVS Combined LOSO — Ensemble + Augmented Subjects")
+    print("=" * 60)
+    t_d = time.time()
+    if ipvs_feats is not None:
+        # Merge all parent maps
+        combined_parent_map = {}
+        combined_parent_map.update(mdvr_parent_map)
+        combined_parent_map.update(ipvs_parent_map)
+
+        # Merge real + augmented from both datasets
+        all_feats_parts = [mdvr_feats, ipvs_feats]
+        all_labels_parts = [mdvr_labels, ipvs_labels]
+        all_sids_parts = [mdvr_sids, ipvs_sids]
+
+        if mdvr_aug_feats is not None:
+            all_feats_parts.append(mdvr_aug_feats)
+            all_labels_parts.append(mdvr_aug_labels)
+            all_sids_parts.append(mdvr_aug_sids)
+        if ipvs_aug_feats is not None:
+            all_feats_parts.append(ipvs_aug_feats)
+            all_labels_parts.append(ipvs_aug_labels)
+            all_sids_parts.append(ipvs_aug_sids)
+
+        combo_feats = {k: np.vstack([f[k] for f in all_feats_parts]) for k in mdvr_feats}
+        combo_labels = np.concatenate(all_labels_parts)
+        combo_sids = np.concatenate(all_sids_parts)
+
+        n_real_combo = len(set(mdvr_sids)) + len(set(ipvs_sids))
+        print(f"  {n_real_combo} real subjects, {len(combo_labels)} total chunks")
+
+        combo_result = loso_cv_augmented(
+            combo_feats, combo_labels, combo_sids,
+            parent_map=combined_parent_map,
+            classifier_type="ensemble", pca_dim=50,
+        )
+        results["D_Combined_ensemble_aug"] = combo_result
+        print(f"\n  Acc={combo_result['accuracy']:.4f} BalAcc={combo_result['balanced_accuracy']:.4f} "
+              f"AUC={combo_result['auc_roc']:.4f} ({combo_result['n_correct']}/{combo_result['n_total']}) "
+              f"[{time.time()-t_d:.1f}s]")
+
+    # --- E) All datasets combined (MDVR + IPVS + Figshare) with augmentation ---
+    print("\n" + "=" * 60)
+    print("E) All Datasets Combined LOSO — Ensemble + Augmented")
+    print("=" * 60)
+    t_e = time.time()
+    if ipvs_feats is not None and fig_feats is not None:
+        all_parent_map = dict(combined_parent_map)
+        # Figshare subjects are real (no augmentation for them — short vowels)
+        for sid in set(fig_sids):
+            all_parent_map[sid] = sid
+
+        all_feats_parts_e = [combo_feats]
+        all_labels_parts_e = [combo_labels]
+        all_sids_parts_e = [combo_sids]
+
+        all_feats_parts_e.append(fig_feats)
+        all_labels_parts_e.append(fig_labels)
+        all_sids_parts_e.append(fig_sids)
+
+        all_feats_e = {k: np.vstack([f[k] for f in all_feats_parts_e]) for k in mdvr_feats}
+        all_labels_e = np.concatenate(all_labels_parts_e)
+        all_sids_e = np.concatenate(all_sids_parts_e)
+
+        n_real_all = n_real_combo + len(set(fig_sids))
+        print(f"  {n_real_all} real subjects (incl. Figshare), {len(all_labels_e)} total chunks")
+
+        all_result = loso_cv_augmented(
+            all_feats_e, all_labels_e, all_sids_e,
+            parent_map=all_parent_map,
+            classifier_type="ensemble", pca_dim=50,
+        )
+        results["E_All_datasets_aug"] = all_result
+        print(f"\n  Acc={all_result['accuracy']:.4f} BalAcc={all_result['balanced_accuracy']:.4f} "
+              f"AUC={all_result['auc_roc']:.4f} ({all_result['n_correct']}/{all_result['n_total']}) "
+              f"[{time.time()-t_e:.1f}s]")
+    elif ipvs_feats is not None:
+        print("  Figshare not available, skipping all-combined")
+    else:
+        print("  Italian PVS not available, skipping combined experiments")
+
+    # --- Summary ---
+    print("\n" + "=" * 65)
+    print("SUMMARY: Augmented + Ensemble Results")
+    print("=" * 65)
+
+    labels_map = {
+        "A_MDVR_ensemble_base": "A) MDVR ensemble (baseline)",
+        "B_MDVR_ensemble_aug": "B) MDVR ensemble + aug subjects",
+        "C_IPVS_ensemble_base": "C) IPVS ensemble (baseline)",
+        "D_Combined_ensemble_aug": "D) MDVR+IPVS ensemble + aug",
+        "E_All_datasets_aug": "E) All datasets ensemble + aug",
+    }
+
+    print(f"\n  {'Experiment':<38s} {'Acc':>7s} {'BalAcc':>7s} {'AUC':>7s} {'Correct':>10s}")
+    print("  " + "-" * 70)
+
+    summary_rows = []
+    best_key, best_bacc = None, 0
+    for key in ["A_MDVR_ensemble_base", "B_MDVR_ensemble_aug", "C_IPVS_ensemble_base",
+                "D_Combined_ensemble_aug", "E_All_datasets_aug"]:
+        if key not in results:
+            continue
+        r = results[key]
+        label = labels_map[key]
+        print(f"  {label:<38s} {r['accuracy']:>7.3f} {r['balanced_accuracy']:>7.3f} "
+              f"{r['auc_roc']:>7.3f} {r['n_correct']:>3d}/{r['n_total']:<3d}")
+        summary_rows.append({
+            "Experiment": label,
+            "Accuracy": f"{r['accuracy']:.4f}",
+            "Balanced_Accuracy": f"{r['balanced_accuracy']:.4f}",
+            "AUC_ROC": f"{r['auc_roc']:.4f}",
+            "Correct": f"{r['n_correct']}/{r['n_total']}",
+        })
+        if r["balanced_accuracy"] > best_bacc:
+            best_bacc = r["balanced_accuracy"]
+            best_key = key
+
+    print(f"\n  BEST: {labels_map.get(best_key, best_key)} (BalAcc = {best_bacc:.4f})")
+
+    # Save CSV
+    csv_path = output_dir / "augmented_experiment_comparison.csv"
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_mod.DictWriter(f, fieldnames=["Experiment", "Accuracy", "Balanced_Accuracy", "AUC_ROC", "Correct"])
+        w.writeheader()
+        w.writerows(summary_rows)
+    print(f"\n  Saved: {csv_path}")
+
+    # Save comparison bar chart
+    exp_keys = [k for k in ["A_MDVR_ensemble_base", "B_MDVR_ensemble_aug", "C_IPVS_ensemble_base",
+                             "D_Combined_ensemble_aug", "E_All_datasets_aug"] if k in results]
+    exp_labels_short = [labels_map[k].split(") ")[1] if ") " in labels_map[k] else labels_map[k]
+                        for k in exp_keys]
+    colors = ["#2196F3", "#1565C0", "#4CAF50", "#FF9800", "#9C27B0"][:len(exp_keys)]
+
+    fig, axes = plt.subplots(1, 3, figsize=(18, 6))
+    for ax, metric, title in [
+        (axes[0], "accuracy", "Accuracy"),
+        (axes[1], "balanced_accuracy", "Balanced Accuracy"),
+        (axes[2], "auc_roc", "AUC-ROC"),
+    ]:
+        vals = [results[k][metric] for k in exp_keys]
+        bars = ax.bar(range(len(vals)), vals, color=colors, edgecolor="black", linewidth=0.5)
+        ax.set_xticks(range(len(vals)))
+        ax.set_xticklabels([k.split("_")[0] for k in exp_keys], fontsize=11)
+        ax.set_ylabel(title)
+        ax.set_title(title)
+        ax.set_ylim(0, 1.0)
+        ax.axhline(0.5, color='gray', linestyle='--', alpha=0.5)
+        ax.axhline(0.9, color='green', linestyle='--', alpha=0.5, label="90% target")
+        for bar, val in zip(bars, vals):
+            ax.text(bar.get_x() + bar.get_width()/2, val + 0.01,
+                    f"{val:.3f}", ha="center", fontsize=9, fontweight="bold")
+        ax.legend(fontsize=8)
+
+    fig.suptitle("Augmented Subjects + Ensemble Classifier Results", fontsize=14)
+
+    from matplotlib.patches import Patch
+    legend_elements = [Patch(facecolor=c, label=l) for c, l in zip(colors, exp_labels_short)]
+    fig.legend(handles=legend_elements, loc='lower center', ncol=len(exp_keys), fontsize=8,
+               bbox_to_anchor=(0.5, -0.02))
+    fig.tight_layout(rect=[0, 0.05, 1, 0.95])
+    fig.savefig(output_dir / "augmented_experiment_comparison.png", dpi=150, bbox_inches='tight')
+    plt.close(fig)
+    print(f"  Saved: {output_dir / 'augmented_experiment_comparison.png'}")
+
+
+# =========================================================================
+# EXPERIMENT 7: Tuned LOSO — Per-Fold Hyperparameter Search
+# =========================================================================
+
+def run_tuned_experiment(config, device):
+    """
+    Experiment 7: Tuned LOSO on Italian PVS dataset.
+
+    Per-fold classifier selection via inner 3-fold stratified CV across
+    8 pre-configured classifiers. Generates comprehensive outputs for
+    presentation: confusion matrix, ROC curve, per-subject results,
+    classification report, and classifier usage breakdown.
+    """
+    import csv as csv_mod
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import seaborn as sns
+    from sklearn.metrics import classification_report, roc_curve, confusion_matrix as cm_func
+    from collections import Counter
+
+    print("\n=== Tuned LOSO — Italian PVS Dataset ===")
+    print("Per-fold classifier selection via inner 3-fold stratified CV\n")
+
+    output_dir = Path(config.data.output_dir) / "experiment7_italian_pvs"
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # --- Scan and extract features (all cached) ---
+    all_samples = scan_all_datasets(
+        PROJECT_ROOT / "data",
+        segment=True,
+        chunk_duration=15.0,
+        chunk_overlap=5.0,
+    )
+
+    ipvs_samples = [s for s in all_samples if s.dataset == "italian_pvs"]
+    if not ipvs_samples:
+        print("ERROR: Italian PVS dataset not found in data/ directory.")
+        return
+
+    n_subjects = len(set(s.subject_id for s in ipvs_samples))
+    print(f"Italian PVS: {len(ipvs_samples)} chunks, {n_subjects} subjects")
+
+    cache = FeatureCache(PROJECT_ROOT / "cache")
+    classical_ext = ClassicalFeatureExtractor(config.classical, config.audio.sample_rate)
+    embedding_ext = SpeechEmbeddingExtractor(config.embedding, device=device, lazy=True)
+    articulatory_ext = ArticulatoryFeatureExtractor(config.articulatory, config.audio.sample_rate)
+    glottal_ext = GlottalFeatureExtractor(config.glottal, config.audio.sample_rate)
+
+    t0 = time.time()
+    ipvs_feats, ipvs_labels, ipvs_sev, ipvs_sids = _extract_dataset_features(
+        ipvs_samples, config, cache, classical_ext, embedding_ext,
+        articulatory_ext, glottal_ext, "ipvs",
+    )
+    print(f"Feature loading took {time.time() - t0:.1f}s")
+
+    if ipvs_feats is None:
+        print("ERROR: Could not extract features for Italian PVS dataset.")
+        return
+
+    # --- Run tuned LOSO ---
+    print("\n" + "=" * 60)
+    print("Tuned LOSO Cross-Validation (Italian PVS)")
+    print("=" * 60)
+    t_run = time.time()
+    results = loso_cv_tuned(ipvs_feats, ipvs_labels, ipvs_sids, pca_dim=50)
+    elapsed = time.time() - t_run
+
+    acc = results["accuracy"]
+    bal_acc = results["balanced_accuracy"]
+    auc = results["auc_roc"]
+    f1 = results["f1_score"]
+    n_correct = results["n_correct"]
+    n_total = results["n_total"]
+
+    print(f"\n  Accuracy:          {acc:.4f} ({n_correct}/{n_total} subjects)")
+    print(f"  Balanced Accuracy: {bal_acc:.4f}")
+    print(f"  F1-Score:          {f1:.4f}")
+    print(f"  AUC-ROC:           {auc:.4f}")
+    print(f"  Time:              {elapsed:.1f}s")
+
+    true = np.array(results["true_labels"])
+    preds = np.array(results["predictions"])
+    probs = np.array(results["probabilities"])
+    subj_ids = results["subject_ids"]
+    best_clfs = results["best_classifiers"]
+
+    # ---- 1. Per-Subject Results CSV ----
+    csv_path = output_dir / "per_subject_results.csv"
+    with open(csv_path, "w", newline="", encoding="utf-8") as f:
+        w = csv_mod.writer(f)
+        w.writerow(["Subject_ID", "True_Label", "Predicted_Label", "Probability_PD",
+                     "Correct", "Classifier_Selected"])
+        for sid, t, p, prob, clf_name in zip(subj_ids, true, preds, probs, best_clfs):
+            w.writerow([
+                sid,
+                "PD" if t == 1 else "HC",
+                "PD" if p == 1 else "HC",
+                f"{prob:.4f}",
+                "Yes" if t == p else "No",
+                clf_name,
+            ])
+    print(f"  Saved: {csv_path}")
+
+    # ---- 2. Classification Report (text) ----
+    report = classification_report(true, preds, target_names=["Healthy", "PD"], digits=4)
+    report_path = output_dir / "classification_report.txt"
+    with open(report_path, "w", encoding="utf-8") as f:
+        f.write("Tuned LOSO Classification Report — Italian PVS Dataset\n")
+        f.write("=" * 55 + "\n\n")
+        f.write(f"Subjects: {n_total}\n")
+        f.write(f"Accuracy: {acc:.4f} ({n_correct}/{n_total})\n")
+        f.write(f"Balanced Accuracy: {bal_acc:.4f}\n")
+        f.write(f"F1-Score: {f1:.4f}\n")
+        f.write(f"AUC-ROC: {auc:.4f}\n\n")
+        f.write(report)
+        f.write("\n\nMethodology:\n")
+        f.write("- Leave-One-Subject-Out (LOSO) cross-validation\n")
+        f.write("- Per-fold classifier selection via inner 3-fold stratified CV\n")
+        f.write("- 8 candidate classifiers: RF(2), GradientBoosting(3), LR(2), SVM(1)\n")
+        f.write("- 4 feature branches: classical(109d), wav2vec2 embeddings(768->PCA 50d),\n")
+        f.write("  articulatory(20d), glottal(10d) = 189 dims total\n")
+        f.write("- Audio segmented into 15s chunks with 5s overlap\n")
+        f.write("- Subject-level prediction via majority voting across chunks\n")
+    print(f"  Saved: {report_path}")
+
+    # ---- 3. Confusion Matrix ----
+    cm = cm_func(true, preds)
+    fig, ax = plt.subplots(figsize=(7, 6))
+    sns.heatmap(
+        cm, annot=True, fmt="d", cmap="Blues",
+        xticklabels=["Healthy", "PD"],
+        yticklabels=["Healthy", "PD"],
+        ax=ax, annot_kws={"size": 22},
+        linewidths=1, linecolor="white",
+    )
+    ax.set_xlabel("Predicted Label", fontsize=13)
+    ax.set_ylabel("True Label", fontsize=13)
+    ax.set_title(
+        f"LOSO Confusion Matrix — Italian PVS\n"
+        f"{n_correct}/{n_total} subjects correct ({acc:.1%} accuracy)",
+        fontsize=13,
+    )
+    # Add percentage annotations below counts
+    for i in range(2):
+        for j in range(2):
+            total_row = cm[i].sum()
+            pct = cm[i][j] / total_row * 100 if total_row > 0 else 0
+            ax.text(j + 0.5, i + 0.72, f"({pct:.0f}%)",
+                    ha="center", va="center", fontsize=11, color="gray")
+    fig.tight_layout()
+    fig.savefig(output_dir / "confusion_matrix.png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved: {output_dir / 'confusion_matrix.png'}")
+
+    # ---- 4. ROC Curve ----
+    try:
+        fpr, tpr, _ = roc_curve(true, probs)
+        fig, ax = plt.subplots(figsize=(7, 6))
+        ax.plot(fpr, tpr, "b-", linewidth=2.5,
+                label=f"Tuned LOSO (AUC = {auc:.3f})")
+        ax.plot([0, 1], [0, 1], "k--", linewidth=1, alpha=0.5, label="Random (AUC = 0.5)")
+        ax.fill_between(fpr, tpr, alpha=0.1, color="blue")
+        ax.set_xlabel("False Positive Rate", fontsize=13)
+        ax.set_ylabel("True Positive Rate", fontsize=13)
+        ax.set_title(f"ROC Curve — Italian PVS ({n_total} subjects, LOSO)", fontsize=13)
+        ax.legend(loc="lower right", fontsize=12)
+        ax.grid(True, alpha=0.3)
+        ax.set_xlim([-0.02, 1.02])
+        ax.set_ylim([-0.02, 1.02])
+        fig.tight_layout()
+        fig.savefig(output_dir / "roc_curve.png", dpi=150, bbox_inches="tight")
+        plt.close(fig)
+        print(f"  Saved: {output_dir / 'roc_curve.png'}")
+    except Exception as e:
+        print(f"  Warning: Could not generate ROC curve: {e}")
+
+    # ---- 5. Classifier Usage Breakdown ----
+    clf_counts = Counter(best_clfs)
+    clf_names = sorted(clf_counts.keys(), key=lambda x: -clf_counts[x])
+    clf_vals = [clf_counts[n] for n in clf_names]
+
+    fig, ax = plt.subplots(figsize=(8, 5))
+    colors_bar = plt.cm.Set2(np.linspace(0, 1, len(clf_names)))
+    bars = ax.barh(range(len(clf_names)), clf_vals, color=colors_bar, edgecolor="black", linewidth=0.5)
+    ax.set_yticks(range(len(clf_names)))
+    ax.set_yticklabels(clf_names, fontsize=11)
+    ax.set_xlabel("Number of Folds Selected", fontsize=12)
+    ax.set_title(f"Classifier Selection Frequency ({n_total} LOSO folds)", fontsize=13)
+    for bar, val in zip(bars, clf_vals):
+        ax.text(bar.get_width() + 0.3, bar.get_y() + bar.get_height()/2,
+                str(val), ha="left", va="center", fontsize=11, fontweight="bold")
+    ax.invert_yaxis()
+    fig.tight_layout()
+    fig.savefig(output_dir / "classifier_usage.png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved: {output_dir / 'classifier_usage.png'}")
+
+    # ---- 6. Summary Metrics Bar Chart ----
+    metrics = {
+        "Accuracy": acc,
+        "Balanced\nAccuracy": bal_acc,
+        "F1-Score": f1,
+        "AUC-ROC": auc,
+    }
+    fig, ax = plt.subplots(figsize=(8, 5))
+    x = range(len(metrics))
+    vals = list(metrics.values())
+    metric_colors = ["#2196F3", "#4CAF50", "#FF9800", "#9C27B0"]
+    bars = ax.bar(x, vals, color=metric_colors, edgecolor="black", linewidth=0.5, width=0.6)
+    ax.set_xticks(x)
+    ax.set_xticklabels(list(metrics.keys()), fontsize=12)
+    ax.set_ylim(0, 1.05)
+    ax.axhline(0.9, color="green", linestyle="--", alpha=0.6, label="90% target")
+    ax.axhline(0.5, color="gray", linestyle="--", alpha=0.4, label="Random baseline")
+    for bar, val in zip(bars, vals):
+        ax.text(bar.get_x() + bar.get_width()/2, val + 0.015,
+                f"{val:.1%}", ha="center", fontsize=12, fontweight="bold")
+    ax.set_title(f"Tuned LOSO Results — Italian PVS ({n_total} subjects)", fontsize=13)
+    ax.legend(fontsize=10)
+    ax.set_ylabel("Score", fontsize=12)
+    fig.tight_layout()
+    fig.savefig(output_dir / "metrics_summary.png", dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    print(f"  Saved: {output_dir / 'metrics_summary.png'}")
+
+    # ---- Final Summary ----
+    print("\n" + "=" * 60)
+    print("EXPERIMENT 7 COMPLETE — Italian PVS Tuned LOSO")
+    print("=" * 60)
+    print(f"  Accuracy:          {acc:.1%} ({n_correct}/{n_total})")
+    print(f"  Balanced Accuracy: {bal_acc:.1%}")
+    print(f"  F1-Score:          {f1:.1%}")
+    print(f"  AUC-ROC:           {auc:.3f}")
+    print(f"\n  Outputs saved to: {output_dir}/")
+    print(f"    - per_subject_results.csv")
+    print(f"    - classification_report.txt")
+    print(f"    - confusion_matrix.png")
+    print(f"    - roc_curve.png")
+    print(f"    - classifier_usage.png")
+    print(f"    - metrics_summary.png")
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="PD Speech Detection Pipeline",
@@ -1536,11 +2480,12 @@ Examples:
   python run_pipeline.py --exp 1 2    MDVR classifiers + LOSO
   python run_pipeline.py --exp 4      Multi-modal comparison only
   python run_pipeline.py --exp 5      Cross-dataset comparison (MDVR vs Italian PVS)
+  python run_pipeline.py --exp 7      Tuned LOSO on Italian PVS (best results, full outputs)
         """,
     )
     parser.add_argument(
         "--exp", nargs="*", type=int, default=None,
-        help="Which experiments to run (1-5). Default: 1-4.",
+        help="Which experiments to run (1-7). Default: 1-4.",
     )
     args = parser.parse_args()
 
@@ -1591,6 +2536,22 @@ Examples:
         print("# Train/test within and across datasets, then combined")
         print("#" * 65)
         run_cross_dataset_experiment(config, device)
+
+    if 6 in experiments:
+        print("\n" + "#" * 65)
+        print("# EXPERIMENT 6: Augmented Subjects + Ensemble Classifier")
+        print("# Subject-level augmentation + soft-voting ensemble")
+        print("# Goal: push accuracy toward 90%")
+        print("#" * 65)
+        run_augmented_experiment(config, device)
+
+    if 7 in experiments:
+        print("\n" + "#" * 65)
+        print("# EXPERIMENT 7: Tuned LOSO — Italian PVS Dataset")
+        print("# Per-fold classifier selection via inner 3-fold CV")
+        print("# Generates full outputs for presentation")
+        print("#" * 65)
+        run_tuned_experiment(config, device)
 
     print("\nDone.")
 

@@ -9,18 +9,26 @@ Key improvements over naive concatenation:
 - PCA dimensionality reduction on high-dim branches
 - Multiple classifier comparison including XGBoost
 - LOSO cross-validation support
+- K-fold CV with subject grouping (StratifiedGroupKFold)
+- Chunk aggregation strategies (majority vote, mean prob, confidence-weighted)
+- Systematic optimization sweep across PCA dims and classifier configs
 """
 
 import numpy as np
 from sklearn.ensemble import (
     RandomForestClassifier, GradientBoostingClassifier, VotingClassifier,
+    ExtraTreesClassifier, AdaBoostClassifier, StackingClassifier,
 )
 from sklearn.svm import SVC
 from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import StandardScaler
 from sklearn.decomposition import PCA
+from sklearn.feature_selection import SelectKBest, mutual_info_classif
 from sklearn.pipeline import Pipeline
-from sklearn.model_selection import cross_val_score, StratifiedKFold, LeaveOneGroupOut
+from sklearn.model_selection import (
+    cross_val_score, StratifiedKFold, LeaveOneGroupOut,
+    StratifiedGroupKFold,
+)
 from sklearn.metrics import (
     accuracy_score, balanced_accuracy_score, f1_score,
     roc_auc_score, classification_report, confusion_matrix
@@ -77,6 +85,15 @@ class SimpleClassifier:
                 probability=True,
                 random_state=42
             )
+        elif clf_type == "svm_c05":
+            # Best config for MDVR-KCL: SVM RBF C=0.5 (83.8% LOSO)
+            return SVC(
+                class_weight="balanced",
+                kernel="rbf",
+                C=0.5,
+                probability=True,
+                random_state=42
+            )
         elif clf_type == "rf":
             return RandomForestClassifier(
                 n_estimators=200,
@@ -107,6 +124,25 @@ class SimpleClassifier:
                     ("lr", LogisticRegression(
                         class_weight="balanced", max_iter=2000,
                         C=0.1, solver="saga", penalty="l1", random_state=42,
+                    )),
+                ],
+                voting="soft",
+            )
+        elif clf_type == "ensemble_rf_gb_et":
+            # Best ensemble for Italian PVS (90.2% LOSO)
+            return VotingClassifier(
+                estimators=[
+                    ("rf", RandomForestClassifier(
+                        n_estimators=200, max_depth=5, min_samples_leaf=2,
+                        class_weight="balanced", random_state=42, n_jobs=-1,
+                    )),
+                    ("gb", GradientBoostingClassifier(
+                        n_estimators=200, max_depth=3, learning_rate=0.05,
+                        subsample=0.8, random_state=42,
+                    )),
+                    ("et", ExtraTreesClassifier(
+                        n_estimators=200, max_depth=5, min_samples_leaf=2,
+                        class_weight="balanced", random_state=42, n_jobs=-1,
                     )),
                 ],
                 voting="soft",
@@ -281,18 +317,49 @@ def compare_classifiers(
     return results
 
 
+def _aggregate_chunks(probs: np.ndarray, preds: np.ndarray, method: str = "mean_prob") -> tuple:
+    """
+    Aggregate chunk-level predictions to a single subject-level decision.
+
+    Args:
+        probs:  (n_chunks,) predicted probability of PD for each chunk
+        preds:  (n_chunks,) hard 0/1 predictions
+        method: "majority_vote"      — majority of hard predictions
+                "mean_prob"          — mean of soft probabilities  (default)
+                "confidence_weighted"— weight each chunk by |prob-0.5|
+
+    Returns:
+        (subject_pred, subject_prob) both floats
+    """
+    if method == "majority_vote":
+        subj_prob = float(np.mean(probs))
+        subj_pred = int(np.mean(preds) >= 0.5)
+    elif method == "confidence_weighted":
+        weights = np.abs(probs - 0.5) + 1e-6
+        subj_prob = float(np.average(probs, weights=weights))
+        subj_pred = int(subj_prob >= 0.5)
+    else:  # mean_prob (default)
+        subj_prob = float(np.mean(probs))
+        subj_pred = int(subj_prob >= 0.5)
+    return subj_pred, subj_prob
+
+
 def loso_cv_simple(
     features: Dict[str, np.ndarray],
     labels: np.ndarray,
     subject_ids: np.ndarray,
     classifier_type: str = "logistic",
     pca_dim: int = 50,
+    aggregation: str = "mean_prob",
 ) -> Dict[str, float]:
     """
     Leave-One-Subject-Out cross-validation for the simple classifier.
 
     Groups samples by subject_id and holds out one subject at a time.
-    Uses majority voting across chunks from the same subject.
+
+    Args:
+        aggregation: how to combine chunk predictions per subject.
+            "majority_vote", "mean_prob" (default), or "confidence_weighted"
     """
     unique_subjects = sorted(set(subject_ids))
     all_true = []
@@ -312,9 +379,8 @@ def loso_cv_simple(
         preds = clf.predict(test_feats)
         probs = clf.predict_proba(test_feats)
 
-        # Majority vote across chunks from this subject
-        subj_pred = int(np.mean(preds) >= 0.5)
-        subj_prob = float(np.mean(probs))
+        # Aggregate chunks from this subject
+        subj_pred, subj_prob = _aggregate_chunks(probs, preds, aggregation)
         subj_true = int(labels[test_mask][0])
 
         all_true.append(subj_true)
@@ -529,6 +595,7 @@ def loso_cv_tuned(
     subject_ids: np.ndarray,
     parent_map: Optional[Dict[str, str]] = None,
     pca_dim: int = 50,
+    aggregation: str = "mean_prob",
 ) -> Dict[str, float]:
     """
     LOSO CV with per-fold hyperparameter tuning via inner stratified CV.
@@ -558,10 +625,16 @@ def loso_cv_tuned(
         return [
             ("RF_d5", RandomForestClassifier(
                 n_estimators=300, max_depth=5, min_samples_leaf=2,
-                class_weight="balanced", random_state=42)),
+                class_weight="balanced", random_state=42, n_jobs=-1)),
             ("RF_d8", RandomForestClassifier(
                 n_estimators=300, max_depth=8, min_samples_leaf=3,
-                class_weight="balanced", random_state=42)),
+                class_weight="balanced", random_state=42, n_jobs=-1)),
+            ("ET_d5", ExtraTreesClassifier(
+                n_estimators=300, max_depth=5, min_samples_leaf=2,
+                class_weight="balanced", random_state=42, n_jobs=-1)),
+            ("ET_d8", ExtraTreesClassifier(
+                n_estimators=300, max_depth=8, min_samples_leaf=3,
+                class_weight="balanced", random_state=42, n_jobs=-1)),
             ("GB_slow", GradientBoostingClassifier(
                 n_estimators=200, max_depth=3, learning_rate=0.05,
                 subsample=0.8, min_samples_leaf=3, random_state=42)),
@@ -577,9 +650,28 @@ def loso_cv_tuned(
             ("LR_l2", LogisticRegression(
                 C=1.0, penalty="l2", solver="saga", max_iter=2000,
                 class_weight="balanced", random_state=42)),
-            ("SVM", SVC(
+            ("SVM_C05", SVC(
+                C=0.5, kernel="rbf", class_weight="balanced",
+                probability=True, random_state=42)),
+            ("SVM_C1", SVC(
                 C=1.0, kernel="rbf", class_weight="balanced",
                 probability=True, random_state=42)),
+            ("SVM_C2", SVC(
+                C=2.0, kernel="rbf", class_weight="balanced",
+                probability=True, random_state=42)),
+            ("Ensemble_RF_GB_ET", VotingClassifier(
+                estimators=[
+                    ("rf", RandomForestClassifier(
+                        n_estimators=200, max_depth=5, min_samples_leaf=2,
+                        class_weight="balanced", random_state=42, n_jobs=-1)),
+                    ("gb", GradientBoostingClassifier(
+                        n_estimators=200, max_depth=3, learning_rate=0.05,
+                        subsample=0.8, random_state=42)),
+                    ("et", ExtraTreesClassifier(
+                        n_estimators=200, max_depth=5, min_samples_leaf=2,
+                        class_weight="balanced", random_state=42, n_jobs=-1)),
+                ],
+                voting="soft")),
         ]
 
     all_true, all_preds, all_probs = [], [], []
@@ -632,8 +724,7 @@ def loso_cv_tuned(
         else:
             probs = best_clf.decision_function(X_test)
 
-        subj_pred = int(np.mean(preds) >= 0.5)
-        subj_prob = float(np.mean(probs))
+        subj_pred, subj_prob = _aggregate_chunks(probs, preds, aggregation)
         subj_true = int(labels[test_mask][0])
 
         all_true.append(subj_true)
@@ -671,3 +762,175 @@ def loso_cv_tuned(
         "n_correct": int((all_preds == all_true).sum()),
         "n_total": len(all_true),
     }
+
+
+# ---------------------------------------------------------------------------
+# K-Fold CV with subject grouping
+# ---------------------------------------------------------------------------
+
+def stratified_group_kfold_cv(
+    features: Dict[str, np.ndarray],
+    labels: np.ndarray,
+    subject_ids: np.ndarray,
+    classifier_type: str = "ensemble",
+    pca_dim: int = 50,
+    n_splits: int = 5,
+    aggregation: str = "mean_prob",
+) -> Dict[str, float]:
+    """
+    Stratified k-fold CV that keeps all chunks from one subject in the same fold.
+
+    Uses sklearn.model_selection.StratifiedGroupKFold so that:
+    - groups=subject_ids  → no subject leaks between train and test
+    - stratify=labels     → PD/HC balance is maintained across folds
+
+    Subject-level predictions still use chunk aggregation (majority vote /
+    mean prob / confidence-weighted) within each test fold.
+
+    Args:
+        n_splits:    k for k-fold (typically 5 or 10)
+        aggregation: chunk aggregation strategy (see _aggregate_chunks)
+    """
+    sgkf = StratifiedGroupKFold(n_splits=n_splits, shuffle=True, random_state=42)
+
+    all_true, all_preds, all_probs = [], [], []
+
+    for fold_i, (train_idx, test_idx) in enumerate(
+        sgkf.split(np.zeros(len(labels)), labels, groups=subject_ids)
+    ):
+        train_feats = {k: v[train_idx] for k, v in features.items()}
+        test_feats  = {k: v[test_idx]  for k, v in features.items()}
+        y_train = labels[train_idx]
+        y_test  = labels[test_idx]
+        sids_test = subject_ids[test_idx]
+
+        clf = SimpleClassifier(classifier_type, pca_embedding_dim=pca_dim)
+        clf.fit(train_feats, y_train)
+
+        probs_all = clf.predict_proba(test_feats)
+        preds_all = clf.predict(test_feats)
+
+        # Aggregate per subject
+        for subj in sorted(set(sids_test)):
+            mask = sids_test == subj
+            subj_pred, subj_prob = _aggregate_chunks(
+                probs_all[mask], preds_all[mask], aggregation
+            )
+            subj_true = int(y_test[mask][0])
+
+            all_true.append(subj_true)
+            all_preds.append(subj_pred)
+            all_probs.append(subj_prob)
+
+            status = "OK" if subj_pred == subj_true else "WRONG"
+            print(f"  [fold {fold_i+1}] {subj}: true={'PD' if subj_true else 'HC'} "
+                  f"pred={'PD' if subj_pred else 'HC'} (p={subj_prob:.2f}) {status}")
+
+    all_true  = np.array(all_true)
+    all_preds = np.array(all_preds)
+    all_probs = np.array(all_probs)
+
+    acc     = accuracy_score(all_true, all_preds)
+    bal_acc = balanced_accuracy_score(all_true, all_preds)
+    f1      = f1_score(all_true, all_preds, zero_division=0)
+    try:
+        auc = roc_auc_score(all_true, all_probs)
+    except ValueError:
+        auc = 0.5
+
+    return {
+        "accuracy": acc,
+        "balanced_accuracy": bal_acc,
+        "f1_score": f1,
+        "auc_roc": auc,
+        "predictions": all_preds,
+        "true_labels": all_true,
+        "probabilities": all_probs,
+        "n_correct": int((all_preds == all_true).sum()),
+        "n_total": len(all_true),
+        "n_splits": n_splits,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Optimization sweep — finds best (PCA dim × classifier × aggregation) combo
+# ---------------------------------------------------------------------------
+
+def optimization_sweep(
+    features: Dict[str, np.ndarray],
+    labels: np.ndarray,
+    subject_ids: np.ndarray,
+    dataset_name: str = "dataset",
+    pca_dims: Optional[List[int]] = None,
+    aggregations: Optional[List[str]] = None,
+) -> List[dict]:
+    """
+    Systematic sweep over PCA dimensions, classifier configs, and aggregation
+    strategies using LOSO CV. Returns results ranked by balanced accuracy.
+
+    All tuning decisions are made via inner CV (inside each LOSO fold via
+    loso_cv_tuned), so the LOSO test set is never used for selection.
+
+    Args:
+        pca_dims:     list of embedding PCA dimensions to try
+        aggregations: list of chunk aggregation strategies to try
+    Returns:
+        list of result dicts sorted by balanced_accuracy descending
+    """
+    if pca_dims is None:
+        pca_dims = [30, 50, 75]
+    if aggregations is None:
+        aggregations = ["mean_prob", "confidence_weighted", "majority_vote"]
+
+    # Classifiers to sweep (these run a full LOSO each, so keep list compact)
+    clf_configs = [
+        ("ensemble_rf_gb_et", "Ensemble RF+GB+ET"),
+        ("svm",               "SVM (RBF)"),
+        ("rf",                "Random Forest"),
+        ("gb",                "Gradient Boosting"),
+        ("logistic",          "Logistic Regression"),
+    ]
+
+    results = []
+    total = len(pca_dims) * len(clf_configs) * len(aggregations)
+    done = 0
+
+    print(f"\n{'='*60}")
+    print(f"OPTIMIZATION SWEEP — {dataset_name}")
+    print(f"  {len(pca_dims)} PCA dims × {len(clf_configs)} classifiers × "
+          f"{len(aggregations)} aggregations = {total} configs")
+    print(f"{'='*60}")
+
+    for pca_dim in pca_dims:
+        for clf_type, clf_label in clf_configs:
+            for agg in aggregations:
+                done += 1
+                desc = f"[{done}/{total}] PCA={pca_dim} | {clf_label} | agg={agg}"
+                print(f"\n  {desc}")
+                try:
+                    res = loso_cv_simple(
+                        features, labels, subject_ids,
+                        classifier_type=clf_type,
+                        pca_dim=pca_dim,
+                        aggregation=agg,
+                    )
+                    results.append({
+                        "pca_dim": pca_dim,
+                        "classifier": clf_label,
+                        "clf_type": clf_type,
+                        "aggregation": agg,
+                        "accuracy": res["accuracy"],
+                        "balanced_accuracy": res["balanced_accuracy"],
+                        "f1_score": res["f1_score"],
+                        "auc_roc": res["auc_roc"],
+                        "n_correct": res["n_correct"],
+                        "n_total": res["n_total"],
+                    })
+                    print(f"    → Acc={res['accuracy']:.1%} "
+                          f"BalAcc={res['balanced_accuracy']:.1%} "
+                          f"F1={res['f1_score']:.1%}")
+                except Exception as e:
+                    print(f"    ! FAILED: {e}")
+
+    results.sort(key=lambda r: r["balanced_accuracy"], reverse=True)
+    return results

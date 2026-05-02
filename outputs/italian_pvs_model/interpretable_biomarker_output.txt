@@ -1,0 +1,9 @@
+Italian PVS Interpretable Biomarker Output
+============================================================
+Baseline balanced accuracy: 0.9817
+
+Ranking (highest to lowest contribution):
+1. classical | perm=98.30% | branch-only BalAcc=0.9759
+2. glottal | perm=0.11% | branch-only BalAcc=0.5901
+3. embedding | perm=1.08% | branch-only BalAcc=0.5000
+4. articulatory | perm=0.52% | branch-only BalAcc=0.5000

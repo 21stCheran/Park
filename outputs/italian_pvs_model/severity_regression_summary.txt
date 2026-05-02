@@ -1,0 +1,15 @@
+Italian PVS Severity Regression Summary (PD only)
+============================================================
+PD chunks: 437
+PD subjects: 24
+Unique true severity values: [2.0]
+
+Chunk-level MAE: 0.0000
+Chunk-level RMSE: 0.0000
+Subject-level MAE: 0.0000
+Subject-level RMSE: 0.0000
+
+Note: The Italian PVS distribution does not ship per-subject
+Hoehn & Yahr scores, so all PD subjects are labelled with a
+constant severity of 2.0. This regression therefore degenerates
+to predicting the mean and is included for completeness only.

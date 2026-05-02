@@ -1,0 +1,11 @@
+Italian PVS LOSO Results
+Accuracy: 91.8% (56/61)
+
+              precision    recall  f1-score   support
+
+          HC     0.9211    0.9459    0.9333        37
+          PD     0.9130    0.8750    0.8936        24
+
+    accuracy                         0.9180        61
+   macro avg     0.9170    0.9105    0.9135        61
+weighted avg     0.9179    0.9180    0.9177        61
